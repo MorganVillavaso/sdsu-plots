@@ -461,7 +461,7 @@ async function draw() {
 
         hovermode: 'closest',
         dragmode: 'zoom',
-        showlegend: true,
+        showlegend: false,
 
         legend: {
           orientation: 'h'
