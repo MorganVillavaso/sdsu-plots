@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SDSU Plots</title>
+<link rel="stylesheet" href="styles.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="toolbar">
+  <h1><span>SDSU</span> Plots</h1>
+  <button class="open-button" id="open-menu" aria-haspopup="dialog">Open a test <span aria-hidden="true">⌄</span></button>
+</header>
+<main class="workspace">
+  <aside class="channels" aria-label="Available channels">
+    <h2>CHANNELS <span>0</span></h2>
+    <div class="search-wrap"><input type="search" placeholder="Search channels" aria-label="Search channels" disabled></div>
+    <p class="sidebar-note">Select a test to see its channels.</p>
+  </aside>
+  <section class="plot" aria-label="Plot area">
+    <div class="empty-state"><h2>Nothing open</h2><button id="open-center">Open a test</button><p>Select a test to start plotting.</p></div>
+  </section>
+  <aside class="plotted" aria-label="Selected channels">
+    <h2>PLOTTED <span>0</span></h2>
+    <p class="sidebar-note">Selected channels will appear here.</p>
+  </aside>
+</main>
+<dialog id="test-dialog" aria-labelledby="dialog-title">
+  <div class="dialog-heading"><h2 id="dialog-title">Open a test</h2><button id="close-menu" aria-label="Close test selector">×</button></div>
+  <input type="search" id="test-search" placeholder="Search tests" aria-label="Search tests">
+  <div class="test-count">0 tests</div>
+  <div class="no-tests"><h3>No tests uploaded yet</h3><p>Tests will appear here once the operator upload system is connected.</p></div>
+</dialog>
+</body>
+</html>
