@@ -1,0 +1,66 @@
+
+name: Deploy SDSU Plots
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Automatically version CSS and JavaScript
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["GITHUB_SHA"][:12]
+          path = Path("index.html")
+          html = path.read_text(encoding="utf-8")
+
+          html = re.sub(
+              r'href="styles\.css(?:\?[^"]*)?"',
+              f'href="styles.css?v={version}"',
+              html
+          )
+
+          html = re.sub(
+              r'src="app\.js(?:\?[^"]*)?"',
+              f'src="app.js?v={version}"',
+              html
+          )
+
+          path.write_text(html, encoding="utf-8")
+          PY
+
+      - name: Upload website
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "."
+
+      - name: Deploy website
+        id: deployment
+        uses: actions/deploy-pages@v4
