@@ -24,6 +24,8 @@ let cursorFrame = 0;
 
 const cache = new Map();
 const downloads = new Map();
+const cursorLoads = new Map();
+const failedChunks = new Map();
 
 async function get(path) {
     const metadata =
@@ -215,6 +217,8 @@ async function openTest(t) {
     selected.clear();
     cache.clear();
     downloads.clear();
+    cursorLoads.clear();
+    failedChunks.clear();
 
     range = null;
     mobileYRanges = {};
@@ -503,8 +507,6 @@ function renderPicked() {
 }
 
 // FAST BINARY CACHE
-// Completed downloads are stored as actual arrays.
-// Cached readings require no asynchronous operation.
 
 function cacheKey(id, file) {
     return id + '/' + file;
@@ -1239,9 +1241,11 @@ function clamp(v, min, max) {
     return Math.max(min, Math.min(max, v));
 }
 
-// FULL-RESOLUTION INTERPOLATION
+// NEAREST ORIGINAL RECORDED SAMPLE
+// No interpolation, averaging, or downsampling.
+// Returns an actual stored sensor measurement.
 
-function interpolate(xs, ys, time) {
+function nearestSample(xs, ys, time) {
     if (!xs || !ys || !xs.length) return null;
 
     if (
@@ -1268,18 +1272,12 @@ function interpolate(xs, ys, time) {
         }
     }
 
-    if (time === xs[lo]) return ys[lo];
-    if (time === xs[hi]) return ys[hi];
+    const distanceLo = Math.abs(time - xs[lo]);
+    const distanceHi = Math.abs(xs[hi] - time);
 
-    if (xs[hi] === xs[lo]) {
-        return ys[lo];
-    }
-
-    const f =
-        (time - xs[lo]) /
-        (xs[hi] - xs[lo]);
-
-    return ys[lo] + f * (ys[hi] - ys[lo]);
+    return distanceLo <= distanceHi
+        ? ys[lo]
+        : ys[hi];
 }
 
 // FIND ORIGINAL DATA CHUNKS
@@ -1325,7 +1323,7 @@ function findChunks(channel, time) {
 }
 
 // SYNCHRONOUS FULL-RESOLUTION LOOKUP
-// No debounce. No network wait for cached data.
+// Always selects the closest original sample.
 
 function cachedReading(testId, channel, time) {
     const target = findChunks(channel, time);
@@ -1352,7 +1350,7 @@ function cachedReading(testId, channel, time) {
     if (parts.length === 1) {
         return {
             ready: true,
-            value: interpolate(
+            value: nearestSample(
                 parts[0].x,
                 parts[0].y,
                 time
@@ -1360,6 +1358,9 @@ function cachedReading(testId, channel, time) {
             target
         };
     }
+
+    // Select the nearest recorded sample across
+    // the boundary between two original chunks.
 
     const a = parts[0];
     const b = parts[1];
@@ -1376,7 +1377,7 @@ function cachedReading(testId, channel, time) {
 
     return {
         ready: true,
-        value: interpolate(
+        value: nearestSample(
             [a.x[i], b.x[0]],
             [a.y[i], b.y[0]],
             time
@@ -1386,9 +1387,6 @@ function cachedReading(testId, channel, time) {
 }
 
 // DOWNLOAD MISSING CHUNKS ONLY
-
-const cursorLoads = new Map();
-const failedChunks = new Map();
 
 function requestChunk(testId, file) {
     const key = cacheKey(testId, file);
@@ -1412,10 +1410,15 @@ function requestChunk(testId, file) {
     cursorLoads.set(key, promise);
 
     promise.then(() => {
-        failedChunks.delete(key);
+        if (g === generation) {
+            failedChunks.delete(key);
+        }
 
     }).catch(error => {
-        failedChunks.set(key, Date.now());
+        if (g === generation) {
+            failedChunks.set(key, Date.now());
+        }
+
         console.error('Cursor download:', error);
 
     }).finally(() => {
@@ -1458,14 +1461,15 @@ function prefetchNeighbors(testId, channel, target) {
 }
 
 // REUSE EXISTING POPUP ROWS
-// Avoid rebuilding the DOM on every mouse movement.
 
 let cursorSignature = '';
 
 function ensureCursorRows(entries) {
-    const signature = entries
-        .map(({ c, color }) => `${c.id}:${color}`)
-        .join('|');
+    const signature =
+        generation + ':' +
+        entries
+            .map(({ c, color }) => `${c.id}:${color}`)
+            .join('|');
 
     if (signature === cursorSignature) return;
 
@@ -1648,13 +1652,13 @@ function updateCursorReadings() {
         }
     }
 
-    // Prioritize data required at the current timestamp.
+    // Prioritize data required at the cursor timestamp.
 
     for (const file of missing) {
         requestChunk(state.testId, file);
     }
 
-    // Prefetch nearby data after current readings are ready.
+    // Prefetch neighboring chunks for smooth movement.
 
     if (!loading) {
         for (const item of prefetch) {
@@ -1670,7 +1674,7 @@ function updateCursorReadings() {
         ? 'Downloading original samples…'
         : unavailable
             ? 'Some original samples unavailable'
-            : 'Full-resolution data · interpolated';
+            : 'Full-resolution data · Nearest recorded sample to cursor';
 
     positionCursorPopup(state);
 }
