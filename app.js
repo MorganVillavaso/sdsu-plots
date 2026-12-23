@@ -2181,13 +2181,35 @@ window.addEventListener('blur', dismissCursor);
 
 updateMobileCounts();
 
+// AUTOMATIC PEAK AND VALLEY SNAPPING
 
-// AUTOMATIC SMART CURSOR SNAPPING
-
-const SNAP_RADIUS = 12;
+const SNAP_RADIUS = 5;
+const SNAP_VERTICAL_RADIUS = 25;
 
 const originalShowCursor = showCursor;
 const originalUpdateReadings = updateCursorReadings;
+const originalDismissCursor = dismissCursor;
+
+const snapDot = el('div');
+
+Object.assign(snapDot.style, {
+    position: 'fixed',
+    display: 'none',
+    width: '8px',
+    height: '8px',
+    borderRadius: '50%',
+    border: '2px solid white',
+    transform: 'translate(-50%, -50%)',
+    pointerEvents: 'none',
+    zIndex: '9999'
+});
+
+document.body.append(snapDot);
+
+dismissCursor = function () {
+    snapDot.style.display = 'none';
+    originalDismissCursor();
+};
 
 function snapLowerBound(xs, time) {
     let lo = 0;
@@ -2215,7 +2237,10 @@ showCursor = function (info, x, y, isTouch) {
         info,
         x,
         y,
-        radius: isTouch ? 20 : SNAP_RADIUS
+        radius: isTouch ? 10 : SNAP_RADIUS,
+        verticalRadius: isTouch
+            ? 40
+            : SNAP_VERTICAL_RADIUS
     };
 };
 
@@ -2224,7 +2249,13 @@ function findAutomaticSnap(state) {
 
     if (!input || !manifest) return null;
 
-    const { info, x, y, radius } = input;
+    const {
+        info,
+        x,
+        y,
+        radius,
+        verticalRadius
+    } = input;
 
     if (!info.graph.isConnected) return null;
 
@@ -2245,16 +2276,18 @@ function findAutomaticSnap(state) {
     const low = Math.min(a, b);
     const high = Math.max(a, b);
 
-    if (!Number.isFinite(low) ||
-        !Number.isFinite(high)) {
+    if (
+        !Number.isFinite(low) ||
+        !Number.isFinite(high)
+    ) {
         return null;
     }
 
     const layout = info.graph._fullLayout;
     const rect = info.graph.getBoundingClientRect();
 
-    let best = null;
-    let bestDistance = radius * radius;
+    let closestChannel = null;
+    let closestDistance = Infinity;
     let loading = false;
 
     for (const trace of info.graph.data) {
@@ -2279,6 +2312,11 @@ function findAutomaticSnap(state) {
             k => k.end >= low &&
                  k.start <= high
         );
+
+        let maximum = null;
+        let minimum = null;
+        let nearest = null;
+        let nearestDistance = Infinity;
 
         for (const chunk of chunks) {
             const part = cachedBinary(
@@ -2324,39 +2362,139 @@ function findAutomaticSnap(state) {
                     continue;
                 }
 
+                const point = {
+                    time: xs[i],
+                    value: ys[i],
+                    channel: c,
+                    color: entry.color,
+                    px: sx,
+                    py: sy
+                };
+
+                if (
+                    !maximum ||
+                    point.value > maximum.value ||
+                    (
+                        point.value === maximum.value &&
+                        Math.abs(sx - x) <
+                        Math.abs(maximum.px - x)
+                    )
+                ) {
+                    maximum = point;
+                }
+
+                if (
+                    !minimum ||
+                    point.value < minimum.value ||
+                    (
+                        point.value === minimum.value &&
+                        Math.abs(sx - x) <
+                        Math.abs(minimum.px - x)
+                    )
+                ) {
+                    minimum = point;
+                }
+
                 const dx = sx - x;
                 const dy = sy - y;
 
                 const distance =
                     dx * dx + dy * dy;
 
-                if (distance < bestDistance) {
-                    bestDistance = distance;
-
-                    best = {
-                        time: xs[i],
-                        value: ys[i],
-                        channel: c,
-                        px: sx
-                    };
+                if (distance < nearestDistance) {
+                    nearestDistance = distance;
+                    nearest = point;
                 }
             }
         }
+
+        if (
+            nearest &&
+            nearestDistance < closestDistance
+        ) {
+            closestDistance = nearestDistance;
+
+            closestChannel = {
+                maximum,
+                minimum,
+                nearest
+            };
+        }
+    }
+
+    if (loading) {
+        return {
+            best: null,
+            loading: true
+        };
+    }
+
+    if (!closestChannel) {
+        return {
+            best: null,
+            loading: false
+        };
+    }
+
+    const {
+        maximum,
+        minimum,
+        nearest
+    } = closestChannel;
+
+    const maxDistance = maximum
+        ? Math.abs(maximum.py - y)
+        : Infinity;
+
+    const minDistance = minimum
+        ? Math.abs(minimum.py - y)
+        : Infinity;
+
+    let best = null;
+
+    if (
+        maxDistance <= verticalRadius ||
+        minDistance <= verticalRadius
+    ) {
+        if (maxDistance <= minDistance) {
+            best = {
+                ...maximum,
+                snapType: 'Maximum'
+            };
+        } else {
+            best = {
+                ...minimum,
+                snapType: 'Minimum'
+            };
+        }
+    } else if (
+        closestDistance <=
+        verticalRadius * verticalRadius
+    ) {
+        best = {
+            ...nearest,
+            snapType: 'Nearest sample'
+        };
     }
 
     return {
         best,
-        loading
+        loading: false
     };
 }
 
 updateCursorReadings = function () {
     const state = cursorState;
 
-    if (!state || !state.snapInput ||
+    snapDot.style.display = 'none';
+
+    if (
+        !state ||
+        !state.snapInput ||
         !manifest ||
         state.generation !== generation ||
-        dialog.open) {
+        dialog.open
+    ) {
         originalUpdateReadings();
         return;
     }
@@ -2384,6 +2522,13 @@ updateCursorReadings = function () {
     if (best) {
         state.time = best.time;
         state.px = best.px;
+
+        Object.assign(snapDot.style, {
+            display: 'block',
+            left: `${best.px}px`,
+            top: `${best.py}px`,
+            background: best.color
+        });
     }
 
     cursorLine.style.left =
@@ -2404,7 +2549,8 @@ updateCursorReadings = function () {
         }
 
         cursorNote.textContent +=
-            ` · Snapped to ${best.channel.name}`;
+            ` · ${best.snapType} snap · ` +
+            best.channel.name;
 
     } else if (result?.loading) {
         cursorNote.textContent +=
@@ -2414,4 +2560,8 @@ updateCursorReadings = function () {
     positionCursorPopup(state);
 };
 
-// END AUTOMATIC SMART CURSOR SNAPPING
+cursorClose.onclick = dismissCursor;
+
+window.addEventListener('blur', dismissCursor);
+
+// END AUTOMATIC PEAK AND VALLEY SNAPPING
