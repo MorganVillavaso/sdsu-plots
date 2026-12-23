@@ -653,3 +653,64 @@ async function draw() {
         }
     }
 }
+
+// MOBILE CONTROLS
+
+const mobileControls = el('div', undefined, 'mobile-controls');
+
+const mobileChannels = el('button', '☰ Channels');
+const mobilePlotted = el('button', 'Plotted');
+
+mobileControls.append(mobileChannels, mobilePlotted);
+$('main').after(mobileControls);
+
+const channelsPanel = $('.channels');
+const plottedPanel = $('.plotted');
+
+function closeMobilePanels() {
+    channelsPanel.classList.remove('mobile-open');
+    plottedPanel.classList.remove('mobile-open');
+    mobileChannels.classList.remove('active');
+    mobilePlotted.classList.remove('active');
+}
+
+function toggleMobilePanel(panel, button) {
+    const wasOpen = panel.classList.contains('mobile-open');
+
+    closeMobilePanels();
+
+    if (!wasOpen) {
+        panel.classList.add('mobile-open');
+        button.classList.add('active');
+    }
+}
+
+mobileChannels.onclick = () => {
+    toggleMobilePanel(channelsPanel, mobileChannels);
+};
+
+mobilePlotted.onclick = () => {
+    toggleMobilePanel(plottedPanel, mobilePlotted);
+};
+
+function resizeMobileGraph() {
+    const graph = $('#graph');
+
+    if (graph && graph._fullLayout) {
+        Plotly.Plots.resize(graph);
+    }
+}
+
+window.addEventListener('resize', () => {
+    if (window.innerWidth > 768) {
+        closeMobilePanels();
+    }
+
+    setTimeout(resizeMobileGraph, 150);
+});
+
+$('.plot').addEventListener('click', () => {
+    if (window.innerWidth <= 768) {
+        closeMobilePanels();
+    }
+});
