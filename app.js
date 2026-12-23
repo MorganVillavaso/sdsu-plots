@@ -161,6 +161,33 @@ mode.disabled = true;
 
 $('.search-wrap').append(mode);
 
+// SHOW UNUSED CHANNELS
+
+const showUnused = el('input');
+
+showUnused.type = 'checkbox';
+showUnused.checked = false;
+showUnused.style.width = 'auto';
+showUnused.style.accentColor = '#d52840';
+
+const unusedLabel = el('label');
+
+unusedLabel.style.display = 'flex';
+unusedLabel.style.alignItems = 'center';
+unusedLabel.style.gap = '8px';
+unusedLabel.style.marginTop = '12px';
+unusedLabel.style.fontSize = '13px';
+unusedLabel.style.cursor = 'pointer';
+
+unusedLabel.append(
+    showUnused,
+    document.createTextNode('Show unused channels')
+);
+
+$('.search-wrap').append(unusedLabel);
+
+showUnused.onchange = renderChannels;
+
 channelSearch.oninput = mode.onchange = renderChannels;
 
 const picked = el('div', undefined, 'picked-list');
@@ -300,7 +327,8 @@ function renderChannels() {
 
     const q = channelSearch.value.toLowerCase();
 
-    const cs = manifest.channels.filter(c => !/unused/i.test(c.name) &&
+    const cs = manifest.channels.filter(c =>
+        (showUnused.checked || !/unused/i.test(c.name)) &&
         (mode.value === 'all' ||
          c.mode === mode.value) &&
         `${c.name} ${c.column} ${c.group}`
