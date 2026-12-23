@@ -1,3 +1,4 @@
+
 'use strict';
 
 const API = 'https://sdsu-plots-api.g6nvnz24c5.workers.dev';
@@ -52,8 +53,10 @@ async function get(path) {
 
 function el(tag, text, cls) {
     const e = document.createElement(tag);
+
     if (text !== undefined) e.textContent = text;
     if (cls) e.className = cls;
+
     return e;
 }
 
@@ -389,8 +392,49 @@ function renderChannels() {
 }
 
 // MEASUREMENT UNITS
+// Operator-defined units take priority.
+// Units change labels only, never recorded values.
 
 function measurement(c) {
+    const override =
+        typeof c.unitOverride === 'string'
+            ? c.unitOverride.trim()
+            : '';
+
+    if (override) {
+        const known = {
+            psi: ['psi', 'Pressure (PSI)', 'PSI'],
+            gpm: ['gpm', 'Volumetric Flow (GPM)', 'GPM'],
+            v: ['V', 'Voltage (V)', 'V'],
+            a: ['A', 'Current (A)', 'A'],
+            '°c': ['C', 'Temperature (°C)', '°C'],
+            lbf: ['lbf', 'Force (lbf)', 'lbf'],
+            '%': ['percent', 'Percentage (%)', '%']
+        };
+
+        const key = override.toLowerCase();
+
+        const match = Object.prototype.hasOwnProperty.call(
+            known, key
+        ) ? known[key] : null;
+
+        if (match) {
+            return {
+                key: match[0],
+                title: match[1],
+                unit: match[2]
+            };
+        }
+
+        return {
+            key: 'other:' + override,
+            title: `Recorded value (${override})`,
+            unit: override
+        };
+    }
+
+    // Automatic fallback for existing tests.
+
     const col = c.column || '';
     const n = Number(col.split('_').pop());
 
@@ -426,6 +470,14 @@ function measurement(c) {
 
     if (c.group === 'PT' && c.mode === 'scaled') {
         const name = c.name.trim();
+
+        if (/^(Fuel Turbine|Ox Turbine)$/i.test(name)) {
+            return {
+                key: 'gpm',
+                title: 'Volumetric Flow (GPM)',
+                unit: 'GPM'
+            };
+        }
 
         if (
             /^psi$/i.test(c.unit || '') ||
@@ -1358,9 +1410,6 @@ function cachedReading(testId, channel, time) {
             target
         };
     }
-
-    // Select the nearest recorded sample across
-    // the boundary between two original chunks.
 
     const a = parts[0];
     const b = parts[1];
