@@ -1,335 +1,1385 @@
-// CUSTOM DESKTOP AND IOS PLOT INTERACTION
+'use strict';
 
-(() => {
-    'use strict';
+const API = 'https://sdsu-plots-api.g6nvnz24c5.workers.dev';
+const $ = s => document.querySelector(s);
+const mobile = window.matchMedia('(max-width: 950px)');
 
-    const popup = document.createElement('div');
-    const line = document.createElement('div');
-    const readings = document.createElement('div');
-    const heading = document.createElement('div');
-    const close = document.createElement('button');
+const dialog = $('#test-dialog');
+const search = $('#test-search');
+const results = $('.no-tests');
+const count = $('.test-count');
 
-    Object.assign(popup.style, {
-        position: 'fixed',
-        display: 'none',
-        zIndex: '10000',
-        background: 'rgba(17,17,17,0.97)',
-        border: '1px solid #555',
-        borderRadius: '7px',
-        padding: '10px 12px',
-        color: '#eee',
-        fontSize: '12px',
-        lineHeight: '1.6',
-        maxWidth: '85vw',
-        maxHeight: '65vh',
-        overflowY: 'auto',
-        boxShadow: '0 4px 15px #0006',
-        pointerEvents: 'none'
+let tests = [];
+let manifest = null;
+let selected = new Map();
+let generation = 0;
+let revision = 0;
+let timer;
+let previousFocus;
+let range = null;
+
+const cache = new Map();
+
+async function get(path) {
+    const metadata =
+        path.startsWith('/tests') ||
+        path.includes('manifest.json');
+
+    const url = API + path + (
+        metadata
+            ? (path.includes('?') ? '&' : '?') +
+              '_fresh=' + Date.now()
+            : ''
+    );
+
+    const r = await fetch(url, {
+        cache: metadata ? 'no-store' : 'default'
     });
 
-    Object.assign(line.style, {
-        position: 'fixed',
-        display: 'none',
-        zIndex: '9999',
-        width: '0',
-        borderLeft: '1px dashed #bbb',
-        pointerEvents: 'none'
-    });
+    if (!r.ok) {
+        throw Error(`HTTP ${r.status}: ${path}`);
+    }
 
-    Object.assign(heading.style, {
-        fontWeight: 'bold',
-        marginBottom: '6px',
-        paddingRight: '25px'
-    });
+    return r;
+}
 
-    close.textContent = '×';
-    close.type = 'button';
-    close.setAttribute('aria-label', 'Dismiss readings');
+function el(tag, text, cls) {
+    const e = document.createElement(tag);
+    if (text !== undefined) e.textContent = text;
+    if (cls) e.className = cls;
+    return e;
+}
 
-    Object.assign(close.style, {
-        position: 'absolute',
-        right: '4px',
-        top: '2px',
-        width: '30px',
-        height: '30px',
-        border: 'none',
-        background: 'transparent',
-        color: '#eee',
-        fontSize: '22px',
-        cursor: 'pointer',
-        display: 'none'
-    });
+// TEST SELECTION
 
-    popup.append(heading, readings, close);
-    document.body.append(line, popup);
+function showTests() {
+    results.replaceChildren();
+    count.textContent = `${tests.length} tests`;
 
-    const style = document.createElement('style');
+    const q = search.value.toLowerCase();
 
-    style.textContent = `
-        #graph .hoverlayer {
-            display: none !important;
+    for (const t of tests.filter(t =>
+        t.name.toLowerCase().includes(q)
+    )) {
+        const b = el('button', undefined, 'test-item');
+
+        b.append(
+            el('strong', t.name),
+            el('small', `${t.channels} channels`)
+        );
+
+        b.onclick = () => openTest(t);
+        results.append(b);
+    }
+
+    if (!results.children.length) {
+        results.textContent = 'No matching tests.';
+    }
+}
+
+async function openTests() {
+    dismissCursor();
+    closeMobilePanels();
+
+    previousFocus = document.activeElement;
+    search.value = '';
+
+    dialog.showModal();
+
+    if (!mobile.matches) search.focus();
+
+    results.textContent = 'Loading tests…';
+
+    try {
+        const loaded = [];
+        let cursor;
+
+        do {
+            const p = await (
+                await get('/tests' + (
+                    cursor
+                        ? '?cursor=' + encodeURIComponent(cursor)
+                        : ''
+                ))
+            ).json();
+
+            loaded.push(...p.tests);
+            cursor = p.nextCursor;
+
+        } while (cursor);
+
+        tests = loaded;
+        showTests();
+
+    } catch (e) {
+        results.textContent = e.message;
+    }
+}
+
+$('#open-menu').onclick = openTests;
+$('#open-center').onclick = openTests;
+$('#close-menu').onclick = () => dialog.close();
+
+search.oninput = showTests;
+
+dialog.addEventListener('close', () => {
+    previousFocus?.focus();
+});
+
+// CHANNEL CONTROLS
+
+const channelSearch = $('.search-wrap input');
+const channelList = el('div', undefined, 'channel-list');
+
+$('.channels .sidebar-note').replaceWith(channelList);
+
+const mode = el('select');
+
+mode.setAttribute('aria-label', 'Channel type');
+
+for (const [v, t] of [
+    ['scaled', 'Scaled'],
+    ['raw', 'Raw'],
+    ['all', 'All channels']
+]) {
+    const o = el('option', t);
+    o.value = v;
+    mode.append(o);
+}
+
+mode.disabled = true;
+
+$('.search-wrap').append(mode);
+
+const showUnused = el('input');
+
+showUnused.type = 'checkbox';
+showUnused.checked = false;
+showUnused.style.width = 'auto';
+showUnused.style.accentColor = '#d52840';
+
+const unusedLabel = el('label');
+
+Object.assign(unusedLabel.style, {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    marginTop: '12px',
+    fontSize: '13px',
+    cursor: 'pointer'
+});
+
+unusedLabel.append(
+    showUnused,
+    document.createTextNode('Show unused channels')
+);
+
+$('.search-wrap').append(unusedLabel);
+
+showUnused.onchange = renderChannels;
+channelSearch.oninput = mode.onchange = renderChannels;
+
+const picked = el('div', undefined, 'picked-list');
+
+$('.plotted .sidebar-note').replaceWith(picked);
+
+const colors = [
+    '#ff5268',
+    '#55b9ff',
+    '#68df9a',
+    '#ffca65',
+    '#bda0ff',
+    '#ff9866',
+    '#55e0de',
+    '#e4a4d4'
+];
+
+// OPEN TEST
+
+async function openTest(t) {
+    const g = ++generation;
+
+    ++revision;
+    clearTimeout(timer);
+
+    dismissCursor();
+    dialog.close();
+    closeMobilePanels();
+
+    manifest = null;
+    selected.clear();
+    cache.clear();
+    range = null;
+
+    channelList.replaceChildren();
+    picked.replaceChildren();
+
+    $('.channels h2 span').textContent = '0';
+    $('.plotted h2 span').textContent = '0';
+
+    channelSearch.disabled = mode.disabled = true;
+
+    updateMobileCounts();
+
+    const area = $('.plot');
+    const oldGraph = $('#graph');
+
+    if (oldGraph && oldGraph._fullLayout) {
+        Plotly.purge(oldGraph);
+    }
+
+    area.classList.remove('has-graph');
+
+    area.replaceChildren(
+        el('p', 'Loading test…')
+    );
+
+    try {
+        const m = await (
+            await get(
+                `/data/${encodeURIComponent(t.id)}/manifest.json`
+            )
+        ).json();
+
+        if (g !== generation) return;
+
+        manifest = m;
+
+        channelSearch.disabled = mode.disabled = false;
+        channelSearch.value = '';
+        mode.value = 'scaled';
+
+        area.replaceChildren();
+        area.classList.add('has-graph');
+
+        const heading = el(
+            'h2',
+            m.name,
+            'plot-title'
+        );
+
+        const status = el(
+            'div',
+            'Select channels to plot.',
+            'plot-status'
+        );
+
+        status.id = 'plot-status';
+
+        const graph = el(
+            'div',
+            undefined,
+            'graph'
+        );
+
+        graph.id = 'graph';
+
+        area.append(heading, status, graph);
+
+        renderChannels();
+        renderPicked();
+
+        if (mobile.matches) {
+            toggleMobilePanel(
+                mobileChannelsPanel,
+                mobileChannelsButton
+            );
         }
 
-        #graph .nsewdrag {
-            cursor: crosshair !important;
+    } catch (e) {
+        if (g === generation) {
+            area.classList.remove('has-graph');
+
+            area.replaceChildren(
+                el('p', e.message)
+            );
+        }
+    }
+}
+
+function label(c) {
+    return `${c.name} (${c.mode})`;
+}
+
+function nextColor() {
+    const used = new Set(
+        [...selected.values()].map(v => v.color)
+    );
+
+    return colors.find(c => !used.has(c)) ||
+        colors[selected.size % colors.length];
+}
+
+function renderChannels() {
+    channelList.replaceChildren();
+
+    if (!manifest) return;
+
+    const q = channelSearch.value.toLowerCase();
+
+    const cs = manifest.channels.filter(c =>
+        (showUnused.checked || !/unused/i.test(c.name)) &&
+        (mode.value === 'all' ||
+         c.mode === mode.value) &&
+        `${c.name} ${c.column} ${c.group}`
+            .toLowerCase()
+            .includes(q)
+    );
+
+    $('.channels h2 span').textContent = cs.length;
+
+    for (const group of ['PT', 'LC', 'TC']) {
+        const items = cs.filter(c => c.group === group);
+
+        if (!items.length) continue;
+
+        channelList.append(
+            el('h3', group, 'group-title')
+        );
+
+        for (const c of items) {
+            const b = el(
+                'button',
+                label(c),
+                'channel-button'
+            );
+
+            b.title = c.column;
+
+            b.setAttribute(
+                'aria-pressed',
+                String(selected.has(c.id))
+            );
+
+            b.onclick = () => {
+                dismissCursor();
+
+                if (selected.has(c.id)) {
+                    selected.delete(c.id);
+                } else {
+                    selected.set(c.id, {
+                        c,
+                        color: nextColor()
+                    });
+                }
+
+                renderChannels();
+                renderPicked();
+                draw();
+            };
+
+            channelList.append(b);
+        }
+    }
+
+    updateMobileCounts();
+}
+
+// MEASUREMENT UNITS
+
+function measurement(c) {
+    const col = c.column || '';
+    const n = Number(col.split('_').pop());
+
+    if (c.group === 'TC') {
+        return {
+            key: 'C',
+            title: 'Temperature (°C)',
+            unit: '°C'
+        };
+    }
+
+    if (c.group === 'LC') {
+        return {
+            key: 'lbf',
+            title: 'Force (lbf)',
+            unit: 'lbf'
+        };
+    }
+
+    if (c.group === 'PT' && c.mode === 'raw') {
+        return n >= 64
+            ? {
+                key: 'A',
+                title: 'Current (A)',
+                unit: 'A'
+            }
+            : {
+                key: 'V',
+                title: 'Voltage (V)',
+                unit: 'V'
+            };
+    }
+
+    if (c.group === 'PT' && c.mode === 'scaled') {
+        const name = c.name.trim();
+
+        if (
+            /^psi$/i.test(c.unit || '') ||
+            /^(?:Fuel Supply|Ox Supply|Fuel Pilot|Ox Pilot|Fuel Tank [12]|Ox Tank (?:[12]|Top)|Fuel Feed|Ox Feed|Purge|Fuel Fill Tank|Main Fuel Line|Main Ox Line|Chamber (?:Bottom|Left|Right|Top)|Engine (?:Dome|Chamber)|Regen IN\s*[12]?|Regen Out)$/i.test(name)
+        ) {
+            return {
+                key: 'psi',
+                title: 'Pressure (PSI)',
+                unit: 'PSI'
+            };
+        }
+    }
+
+    const unit = c.unit || 'unverified';
+
+    return {
+        key: 'other:' + unit,
+
+        title: unit === 'Scaled'
+            ? 'Scaled value (unit unverified)'
+            : `Recorded value (${unit})`,
+
+        unit: unit === 'Scaled'
+            ? 'unit unverified'
+            : unit
+    };
+}
+
+// DYNAMIC Y AXES
+
+function axesFor(entries) {
+    const axes = new Map();
+
+    for (const { c, color } of [...entries].reverse()) {
+        const m = measurement(c);
+
+        if (!axes.has(m.key)) {
+            axes.set(m.key, {
+                ...m,
+                color,
+                index: axes.size + 1
+            });
+        }
+    }
+
+    return axes;
+}
+
+function renderPicked() {
+    picked.replaceChildren();
+
+    $('.plotted h2 span').textContent = selected.size;
+
+    const axes = axesFor([...selected.values()]);
+
+    for (const { c, color } of selected.values()) {
+        const a = axes.get(measurement(c).key);
+
+        const b = el(
+            'button',
+            `y${a.index} · ${label(c)} ×`,
+            'picked-button'
+        );
+
+        b.style.borderLeft = `4px solid ${color}`;
+
+        b.onclick = () => {
+            dismissCursor();
+            selected.delete(c.id);
+            renderChannels();
+            renderPicked();
+            draw();
+        };
+
+        picked.append(b);
+    }
+
+    updateMobileCounts();
+}
+
+// BINARY DATA LOADING
+
+async function binary(id, file) {
+    const key = id + '/' + file;
+
+    if (cache.has(key)) {
+        return cache.get(key);
+    }
+
+    const promise = (async () => {
+        const r = await get(
+            `/data/${encodeURIComponent(id)}/` +
+            file.split('/').map(encodeURIComponent).join('/')
+        );
+
+        let buf = await r.arrayBuffer();
+
+        const bytes = new Uint8Array(buf);
+
+        if (bytes[0] === 31 && bytes[1] === 139) {
+            buf = await new Response(
+                new Blob([buf])
+                    .stream()
+                    .pipeThrough(
+                        new DecompressionStream('gzip')
+                    )
+            ).arrayBuffer();
         }
 
-        @media (max-width: 950px) {
-            #graph {
-                touch-action: none;
+        if (buf.byteLength % 16) {
+            throw Error('Invalid binary chunk');
+        }
+
+        const d = new DataView(buf);
+        const x = [];
+        const y = [];
+
+        for (let i = 0; i < buf.byteLength; i += 16) {
+            x.push(d.getFloat64(i, true));
+            y.push(d.getFloat64(i + 8, true));
+        }
+
+        return { x, y };
+    })();
+
+    cache.set(key, promise);
+
+    const cacheLimit = mobile.matches ? 30 : 100;
+
+    if (cache.size > cacheLimit) {
+        cache.delete(cache.keys().next().value);
+    }
+
+    try {
+        return await promise;
+    } catch (e) {
+        cache.delete(key);
+        throw e;
+    }
+}
+
+async function traceData(id, c, r) {
+    const chunks = r
+        ? c.chunks.filter(k =>
+            k.end >= r[0] &&
+            k.start <= r[1]
+        )
+        : [];
+
+    const sampleLimit = mobile.matches
+        ? 150000
+        : 300000;
+
+    if (
+        !r ||
+        chunks.reduce((n, k) => n + k.count, 0) > sampleLimit
+    ) {
+        return {
+            ...await binary(id, c.overview),
+            detail: false
+        };
+    }
+
+    const parts = await Promise.all(
+        chunks.map(k => binary(id, k.file))
+    );
+
+    const points = [];
+
+    for (const p of parts) {
+        for (let i = 0; i < p.x.length; i++) {
+            if (
+                p.x[i] >= r[0] &&
+                p.x[i] <= r[1]
+            ) {
+                points.push([p.x[i], p.y[i]]);
             }
         }
-    `;
+    }
 
-    document.head.append(style);
+    points.sort((a, b) => a[0] - b[0]);
+
+    return {
+        x: points.map(p => p[0]),
+        y: points.map(p => p[1]),
+        detail: true
+    };
+}
+
+// PLOT RENDERING
+
+let mobileNavigating = false;
+let mobileYRanges = {};
+
+async function draw() {
+    const rev = ++revision;
+    const g = generation;
+    const m = manifest;
+    const r = range && [...range];
+
+    const graph = $('#graph');
+    const status = $('#plot-status');
+
+    if (!m || !graph) return;
+
+    if (!selected.size) {
+        dismissCursor();
+
+        if (graph._fullLayout) {
+            Plotly.purge(graph);
+        }
+
+        graph.replaceChildren();
+
+        status.textContent =
+            'Select channels to plot.';
+
+        return;
+    }
+
+    status.textContent = 'Loading channels…';
+
+    try {
+        const entries = [...selected.values()];
+        const axes = axesFor(entries);
+        const axisLayout = {};
+
+        const small = mobile.matches;
+        const extra = axes.size - 1;
+
+        const step = Math.min(
+            small ? 0.13 : 0.105,
+            0.40 / Math.max(1, extra)
+        );
+
+        const left = step * Math.floor(extra / 2);
+
+        const right =
+            1 - step * Math.ceil(extra / 2);
+
+        for (const a of axes.values()) {
+            const i = a.index;
+
+            const side =
+                i === 1 || i % 2 === 1
+                    ? 'left'
+                    : 'right';
+
+            const position = side === 'left'
+                ? left - step * Math.floor((i - 1) / 2)
+                : right + step * Math.floor((i - 2) / 2);
+
+            const key =
+                i === 1 ? 'yaxis' : 'yaxis' + i;
+
+            axisLayout[key] = {
+                title: {
+                    text: small ? a.unit : a.title,
+
+                    font: {
+                        color: a.color,
+                        size: small ? 11 : 14
+                    },
+
+                    standoff: small ? 4 : 8
+                },
+
+                tickfont: {
+                    color: a.color,
+                    size: small ? 10 : 12
+                },
+
+                autorange: true,
+                showgrid: i === 1,
+                gridcolor: '#383838',
+                zeroline: false,
+                automargin: true,
+                side,
+
+                ...(i === 1 ? {} : {
+                    overlaying: 'y',
+                    anchor: 'free',
+
+                    position: Math.max(
+                        0,
+                        Math.min(1, position)
+                    )
+                }),
+
+                ...(small && mobileYRanges[key]
+                    ? {
+                        range: mobileYRanges[key],
+                        autorange: false
+                    }
+                    : {})
+            };
+        }
+
+        const data = await Promise.all(
+            entries.map(async ({ c, color }) => {
+                const d = await traceData(m.id, c, r);
+
+                const a = axes.get(
+                    measurement(c).key
+                );
+
+                return {
+                    detail: d.detail,
+
+                    trace: {
+                        x: d.x,
+                        y: d.y,
+
+                        name: label(c),
+
+                        type: 'scattergl',
+                        mode: 'lines',
+
+                        yaxis: a.index === 1
+                            ? 'y'
+                            : 'y' + a.index,
+
+                        showlegend: false,
+                        hoverinfo: 'skip',
+
+                        meta: {
+                            unit: a.unit,
+                            detail: d.detail
+                        },
+
+                        line: {
+                            color,
+                            width: small ? 1.2 : 1.4
+                        }
+                    }
+                };
+            })
+        );
+
+        if (
+            rev !== revision ||
+            g !== generation ||
+            mobileNavigating
+        ) return;
+
+        await Plotly.react(
+            graph,
+
+            data.map(d => d.trace),
+
+            {
+                paper_bgcolor: '#1e1e1e',
+                plot_bgcolor: '#1e1e1e',
+
+                autosize: true,
+
+                font: {
+                    color: '#eee',
+                    size: small ? 10 : 12
+                },
+
+                margin: {
+                    l: small ? 48 : 85,
+                    r: small
+                        ? (extra ? 48 : 12)
+                        : (extra ? 85 : 20),
+                    t: small ? 32 : 20,
+                    b: small ? 48 : 85
+                },
+
+                xaxis: {
+                    domain: [left, right],
+
+                    showspikes: false,
+
+                    title: {
+                        text: small
+                            ? 'Time (s)'
+                            : 'Time since recording start (s)',
+
+                        standoff: small ? 6 : 15
+                    },
+
+                    automargin: true,
+                    gridcolor: '#383838',
+
+                    ...(r
+                        ? { range: r }
+                        : { autorange: true }
+                    )
+                },
+
+                ...axisLayout,
+
+                hovermode: false,
+
+                dragmode: small ? false : 'zoom',
+
+                showlegend: false,
+
+                uirevision:
+                    String(g) + ':' +
+                    [...axes.keys()].join('|')
+            },
+
+            {
+                responsive: true,
+                scrollZoom: !small,
+                displaylogo: false,
+
+                displayModeBar: small ? true : 'hover',
+
+                modeBarButtonsToRemove: [
+                    'lasso2d',
+                    'select2d'
+                ]
+            }
+        );
+
+        if (
+            rev !== revision ||
+            g !== generation
+        ) return;
+
+        status.textContent = data.every(d => d.detail)
+            ? 'Full-resolution samples in view'
+            : 'Overview data • Zoom in for full resolution';
+
+        graph.removeAllListeners('plotly_relayout');
+
+        graph.on('plotly_relayout', e => {
+            if (mobileNavigating) return;
+
+            dismissCursor();
+
+            if (e['xaxis.autorange']) {
+                range = null;
+                mobileYRanges = {};
+
+            } else if (
+                e['xaxis.range[0]'] !== undefined &&
+                e['xaxis.range[1]'] !== undefined
+            ) {
+                range = [
+                    Number(e['xaxis.range[0]']),
+                    Number(e['xaxis.range[1]'])
+                ];
+
+            } else if (
+                Array.isArray(e['xaxis.range'])
+            ) {
+                range = e['xaxis.range'].map(Number);
+
+            } else {
+                return;
+            }
+
+            clearTimeout(timer);
+
+            timer = setTimeout(draw, 250);
+        });
+
+        installCursorEvents(graph);
+
+    } catch (e) {
+        if (
+            rev === revision &&
+            g === generation
+        ) {
+            status.textContent =
+                'Plot error: ' + e.message;
+        }
+    }
+}
+
+// MOBILE INTERFACE
+
+const mobileControls = el(
+    'div',
+    undefined,
+    'mobile-controls'
+);
+
+const mobileChannelsButton = el(
+    'button',
+    '☰ Channels'
+);
+
+const mobilePlottedButton = el(
+    'button',
+    'Plotted (0)'
+);
+
+const mobileChannelsPanel = $('.channels');
+const mobilePlottedPanel = $('.plotted');
+
+mobileChannelsButton.setAttribute(
+    'aria-expanded',
+    'false'
+);
+
+mobilePlottedButton.setAttribute(
+    'aria-expanded',
+    'false'
+);
+
+mobileControls.append(
+    mobileChannelsButton,
+    mobilePlottedButton
+);
+
+$('.workspace').after(mobileControls);
+
+function updateMobileCounts() {
+    mobileChannelsButton.textContent =
+        '☰ Channels';
+
+    mobilePlottedButton.textContent =
+        `Plotted (${selected.size})`;
+}
+
+function closeMobilePanels() {
+    mobileChannelsPanel.classList.remove('mobile-open');
+    mobilePlottedPanel.classList.remove('mobile-open');
+
+    mobileChannelsButton.classList.remove('active');
+    mobilePlottedButton.classList.remove('active');
+
+    mobileChannelsButton.setAttribute(
+        'aria-expanded',
+        'false'
+    );
+
+    mobilePlottedButton.setAttribute(
+        'aria-expanded',
+        'false'
+    );
+}
+
+function toggleMobilePanel(panel, button) {
+    dismissCursor();
+
+    const wasOpen = panel.classList.contains('mobile-open');
+
+    closeMobilePanels();
+
+    if (!wasOpen) {
+        panel.classList.add('mobile-open');
+        button.classList.add('active');
+
+        button.setAttribute(
+            'aria-expanded',
+            'true'
+        );
+    }
+}
+
+mobileChannelsButton.onclick = () => {
+    toggleMobilePanel(
+        mobileChannelsPanel,
+        mobileChannelsButton
+    );
+};
+
+mobilePlottedButton.onclick = () => {
+    toggleMobilePanel(
+        mobilePlottedPanel,
+        mobilePlottedButton
+    );
+};
+
+$('.plot').addEventListener('pointerdown', () => {
+    if (mobile.matches) {
+        closeMobilePanels();
+    }
+});
+
+let resizeTimer;
+
+window.addEventListener('resize', () => {
+    dismissCursor();
+
+    if (!mobile.matches) {
+        closeMobilePanels();
+    }
+
+    clearTimeout(resizeTimer);
+
+    resizeTimer = setTimeout(() => {
+        const graph = $('#graph');
+
+        if (graph && graph._fullLayout) {
+            Plotly.Plots.resize(graph);
+        }
+    }, 150);
+});
+
+mobile.addEventListener('change', () => {
+    dismissCursor();
+    closeMobilePanels();
+
+    mobileYRanges = {};
+
+    if (manifest && selected.size) {
+        draw();
+    }
+});
+
+// CUSTOM CURSOR ELEMENTS
+
+const cursorPopup = el('div');
+const cursorLine = el('div');
+const cursorHeading = el('div');
+const cursorReadings = el('div');
+const cursorClose = el('button', '×');
+
+Object.assign(cursorPopup.style, {
+    position: 'fixed',
+    display: 'none',
+    zIndex: '10000',
+    background: 'rgba(17,17,17,0.97)',
+    border: '1px solid #555',
+    borderRadius: '7px',
+    padding: '10px 12px',
+    color: '#eee',
+    fontSize: '12px',
+    lineHeight: '1.6',
+    maxWidth: '85vw',
+    maxHeight: '65vh',
+    overflowY: 'auto',
+    boxShadow: '0 4px 15px #0006',
+    pointerEvents: 'none',
+    boxSizing: 'border-box'
+});
+
+Object.assign(cursorLine.style, {
+    position: 'fixed',
+    display: 'none',
+    zIndex: '9999',
+    width: '0',
+    borderLeft: '1px dashed #bbb',
+    pointerEvents: 'none'
+});
+
+Object.assign(cursorHeading.style, {
+    fontWeight: 'bold',
+    marginBottom: '6px',
+    paddingRight: '25px'
+});
+
+cursorClose.type = 'button';
+
+cursorClose.setAttribute(
+    'aria-label',
+    'Dismiss readings'
+);
+
+Object.assign(cursorClose.style, {
+    position: 'absolute',
+    right: '4px',
+    top: '2px',
+    width: '30px',
+    height: '30px',
+    border: 'none',
+    background: 'transparent',
+    color: '#eee',
+    fontSize: '22px',
+    cursor: 'pointer',
+    display: 'none'
+});
+
+cursorPopup.append(
+    cursorHeading,
+    cursorReadings,
+    cursorClose
+);
+
+document.body.append(
+    cursorLine,
+    cursorPopup
+);
+
+function dismissCursor() {
+    cursorPopup.style.display = 'none';
+    cursorLine.style.display = 'none';
+}
+
+cursorClose.onclick = dismissCursor;
+
+const cursorStyle = el('style');
+
+cursorStyle.textContent = `
+    #graph .nsewdrag {
+        cursor: crosshair !important;
+    }
+
+    @media (max-width: 950px) {
+        #graph {
+            touch-action: none;
+        }
+    }
+`;
+
+document.head.append(cursorStyle);
+
+// CURSOR GEOMETRY
+
+function graphInfo(graph) {
+    if (
+        !graph ||
+        !graph._fullLayout ||
+        !graph.data?.length
+    ) {
+        return null;
+    }
+
+    const xa = graph._fullLayout.xaxis;
+    const ya = graph._fullLayout.yaxis;
+
+    if (!xa || !ya) return null;
+
+    const rect = graph.getBoundingClientRect();
+
+    return {
+        graph,
+        xa,
+        ya,
+        left: rect.left + xa._offset,
+        top: rect.top + ya._offset,
+        width: xa._length,
+        height: ya._length
+    };
+}
+
+function inside(info, x, y) {
+    return (
+        x >= info.left &&
+        x <= info.left + info.width &&
+        y >= info.top &&
+        y <= info.top + info.height
+    );
+}
+
+function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+}
+
+// INTERPOLATE DISPLAYED DATA
+
+function interpolate(xs, ys, time) {
+    if (!xs || !ys || !xs.length) return null;
+
+    if (
+        time < xs[0] ||
+        time > xs[xs.length - 1]
+    ) {
+        return null;
+    }
+
+    if (xs.length === 1) {
+        return ys[0];
+    }
+
+    let lo = 0;
+    let hi = xs.length - 1;
+
+    while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+
+        if (xs[mid] <= time) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (xs[hi] === xs[lo]) {
+        return ys[lo];
+    }
+
+    const f =
+        (time - xs[lo]) /
+        (xs[hi] - xs[lo]);
+
+    return ys[lo] + f * (ys[hi] - ys[lo]);
+}
+
+// DISPLAY FLOATING CURSOR
+
+function showCursor(info, x, y, isTouch) {
+    if (dialog.open) {
+        dismissCursor();
+        return;
+    }
+
+    const px = clamp(
+        x,
+        info.left,
+        info.left + info.width
+    );
+
+    const time = info.xa.p2l(px - info.left);
+
+    if (!Number.isFinite(time)) return;
+
+    Object.assign(cursorLine.style, {
+        display: 'block',
+        left: `${px}px`,
+        top: `${info.top}px`,
+        height: `${info.height}px`
+    });
+
+    cursorHeading.textContent =
+        `Time: ${time.toFixed(6)} s`;
+
+    cursorReadings.replaceChildren();
+
+    let approximate = false;
+
+    for (const trace of info.graph.data) {
+        const value = interpolate(
+            trace.x,
+            trace.y,
+            time
+        );
+
+        const unit = trace.meta?.unit || '';
+
+        if (!trace.meta?.detail) {
+            approximate = true;
+        }
+
+        const row = el('div');
+        const swatch = el('span');
+        const reading = el('span');
+
+        Object.assign(row.style, {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            marginTop: '4px'
+        });
+
+        Object.assign(swatch.style, {
+            display: 'inline-block',
+            width: '16px',
+            height: '3px',
+            flexShrink: '0',
+            background: trace.line?.color || '#fff'
+        });
+
+        const formatted =
+            value === null || !Number.isFinite(value)
+                ? 'N/A'
+                : `${Number(value).toPrecision(6)} ${unit}`;
+
+        reading.textContent =
+            `${trace.name}: ${formatted}`;
+
+        row.append(swatch, reading);
+        cursorReadings.append(row);
+    }
+
+    const note = el(
+        'div',
+        approximate
+            ? 'Approximate · overview data'
+            : 'Interpolated at cursor time'
+    );
+
+    Object.assign(note.style, {
+        color: '#999',
+        fontSize: '10px',
+        marginTop: '7px'
+    });
+
+    cursorReadings.append(note);
+
+    cursorPopup.style.display = 'block';
+
+    cursorPopup.style.pointerEvents =
+        isTouch ? 'auto' : 'none';
+
+    cursorClose.style.display =
+        isTouch ? 'block' : 'none';
+
+    const w = cursorPopup.offsetWidth;
+    const h = cursorPopup.offsetHeight;
+
+    let popupX;
+    let popupY;
+
+    if (isTouch) {
+        popupX = px + 18;
+        popupY = y - h - 28;
+
+        if (popupX + w > window.innerWidth - 8) {
+            popupX = px - w - 18;
+        }
+
+        if (popupY < 8) {
+            popupY = y + 28;
+        }
+
+    } else {
+        popupX = px + 20;
+        popupY = y - h / 2;
+
+        if (popupX + w > window.innerWidth - 8) {
+            popupX = px - w - 20;
+        }
+    }
+
+    cursorPopup.style.left = `${
+        clamp(
+            popupX,
+            8,
+            Math.max(8, window.innerWidth - w - 8)
+        )
+    }px`;
+
+    cursorPopup.style.top = `${
+        clamp(
+            popupY,
+            8,
+            Math.max(8, window.innerHeight - h - 8)
+        )
+    }px`;
+}
+
+// GRAPH-SPECIFIC INTERACTION
+
+const installedGraphs = new WeakSet();
+
+function installCursorEvents(graph) {
+    if (installedGraphs.has(graph)) return;
+
+    installedGraphs.add(graph);
 
     let gesture = null;
     let touchActive = false;
     let navigationUsed = false;
 
-    function dismiss() {
-        popup.style.display = 'none';
-        line.style.display = 'none';
-    }
+    let pendingFrame = 0;
+    let pendingUpdate = null;
+    let navigationPromise = Promise.resolve();
 
-    close.addEventListener('click', dismiss);
+    // DESKTOP MOUSE
 
-    function graphInfo() {
-        const graph = document.getElementById('graph');
-
+    graph.addEventListener('pointermove', event => {
         if (
-            !graph ||
-            !graph._fullLayout ||
-            !graph.data ||
-            !graph.data.length
-        ) {
-            return null;
-        }
-
-        const xa = graph._fullLayout.xaxis;
-        const ya = graph._fullLayout.yaxis;
-
-        if (!xa || !ya) return null;
-
-        const rect = graph.getBoundingClientRect();
-
-        return {
-            graph,
-            xa,
-            ya,
-            left: rect.left + xa._offset,
-            top: rect.top + ya._offset,
-            width: xa._length,
-            height: ya._length
-        };
-    }
-
-    function inside(info, x, y) {
-        return (
-            x >= info.left &&
-            x <= info.left + info.width &&
-            y >= info.top &&
-            y <= info.top + info.height
-        );
-    }
-
-    function clamp(v, min, max) {
-        return Math.max(min, Math.min(max, v));
-    }
-
-    function interpolate(xs, ys, time) {
-        if (!xs || !ys || !xs.length) return null;
-
-        if (
-            time < xs[0] ||
-            time > xs[xs.length - 1]
-        ) {
-            return null;
-        }
-
-        let lo = 0;
-        let hi = xs.length - 1;
-
-        while (hi - lo > 1) {
-            const mid = Math.floor((lo + hi) / 2);
-
-            if (xs[mid] <= time) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-
-        if (xs[hi] === xs[lo]) {
-            return ys[lo];
-        }
-
-        const f =
-            (time - xs[lo]) /
-            (xs[hi] - xs[lo]);
-
-        return ys[lo] + f * (ys[hi] - ys[lo]);
-    }
-
-    function showCursor(info, x, y, isTouch) {
-        const px = clamp(
-            x,
-            info.left,
-            info.left + info.width
-        );
-
-        const time = info.xa.p2l(px - info.left);
-
-        if (!Number.isFinite(time)) return;
-
-        Object.assign(line.style, {
-            display: 'block',
-            left: `${px}px`,
-            top: `${info.top}px`,
-            height: `${info.height}px`
-        });
-
-        heading.textContent =
-            `Time: ${time.toFixed(6)} s`;
-
-        readings.replaceChildren();
-
-        const entries = [...selected.values()];
-
-        const status =
-            document.getElementById('plot-status');
-
-        const approximate =
-            /overview/i.test(status?.textContent || '');
-
-        info.graph.data.forEach((trace, index) => {
-            const value = interpolate(
-                trace.x,
-                trace.y,
-                time
-            );
-
-            const entry = entries[index];
-
-            const unit = entry
-                ? measurement(entry.c).unit
-                : '';
-
-            const row = document.createElement('div');
-            const swatch = document.createElement('span');
-            const text = document.createElement('span');
-
-            Object.assign(row.style, {
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                marginTop: '4px'
-            });
-
-            Object.assign(swatch.style, {
-                width: '16px',
-                height: '3px',
-                flexShrink: '0',
-                background: trace.line?.color || '#fff'
-            });
-
-            const formatted =
-                value === null || !Number.isFinite(value)
-                    ? 'N/A'
-                    : `${Number(value).toPrecision(6)} ${unit}`;
-
-            text.textContent =
-                `${trace.name}: ${formatted}`;
-
-            row.append(swatch, text);
-            readings.append(row);
-        });
-
-        const note = document.createElement('div');
-
-        note.textContent = approximate
-            ? 'Approximate · overview data'
-            : 'Interpolated at cursor time';
-
-        Object.assign(note.style, {
-            color: '#999',
-            fontSize: '10px',
-            marginTop: '7px'
-        });
-
-        readings.append(note);
-
-        popup.style.display = 'block';
-        popup.style.pointerEvents =
-            isTouch ? 'auto' : 'none';
-
-        close.style.display =
-            isTouch ? 'block' : 'none';
-
-        const w = popup.offsetWidth;
-        const h = popup.offsetHeight;
-
-        let popupX;
-        let popupY;
-
-        if (isTouch) {
-            // Keep readings above the finger.
-
-            popupX = px + 18;
-            popupY = y - h - 28;
-
-            if (popupX + w > window.innerWidth - 8) {
-                popupX = px - w - 18;
-            }
-
-            if (popupY < 8) {
-                popupY = y + 28;
-            }
-
-        } else {
-            // Desktop popup follows both mouse axes.
-
-            popupX = px + 20;
-            popupY = y - h / 2;
-
-            if (popupX + w > window.innerWidth - 8) {
-                popupX = px - w - 20;
-            }
-        }
-
-        popup.style.left = `${
-            clamp(
-                popupX,
-                8,
-                Math.max(8, window.innerWidth - w - 8)
-            )
-        }px`;
-
-        popup.style.top = `${
-            clamp(
-                popupY,
-                8,
-                Math.max(8, window.innerHeight - h - 8)
-            )
-        }px`;
-    }
-
-    // DESKTOP MOUSE INTERACTION
-
-    document.addEventListener('pointermove', event => {
-        if (
-            event.pointerType !== 'mouse' ||
-            mobile.matches
+            mobile.matches ||
+            event.pointerType === 'touch'
         ) return;
 
-        const info = graphInfo();
+        const info = graphInfo(graph);
 
         if (
             !info ||
             event.buttons ||
-            !inside(info, event.clientX, event.clientY)
+            !inside(
+                info,
+                event.clientX,
+                event.clientY
+            )
         ) {
-            dismiss();
+            dismissCursor();
             return;
         }
 
@@ -342,7 +1392,19 @@
 
     }, { passive: true });
 
-    // IOS TWO-FINGER NAVIGATION
+    graph.addEventListener('pointerleave', () => {
+        if (!mobile.matches) {
+            dismissCursor();
+        }
+    });
+
+    graph.addEventListener('pointerdown', event => {
+        if (event.pointerType === 'mouse') {
+            dismissCursor();
+        }
+    });
+
+    // TWO-FINGER GEOMETRY
 
     function midpoint(a, b) {
         return {
@@ -365,8 +1427,13 @@
         const a = touches[0];
         const b = touches[1];
 
+        clearTimeout(timer);
+        ++revision;
+
+        mobileNavigating = true;
+        navigationUsed = true;
+
         gesture = {
-            graph: info.graph,
             info,
             center: midpoint(a, b),
             distance: distance(a, b),
@@ -375,7 +1442,7 @@
         };
 
         for (const [key, axis] of Object.entries(
-            info.graph._fullLayout
+            graph._fullLayout
         )) {
             if (
                 /^yaxis\d*$/.test(key) &&
@@ -385,12 +1452,11 @@
             }
         }
 
-        navigationUsed = true;
-        dismiss();
+        dismissCursor();
     }
 
-    function navigate(touches) {
-        if (!gesture) return;
+    function navigationUpdate(touches) {
+        if (!gesture) return null;
 
         const a = touches[0];
         const b = touches[1];
@@ -466,40 +1532,51 @@
             update[`${key}.autorange`] = false;
         }
 
-        Plotly.relayout(gesture.graph, update)
+        return update;
+    }
+
+    function applyNavigation(update) {
+        if (!update) return;
+
+        navigationPromise = navigationPromise
+            .then(() => {
+                if (!graph.isConnected) return;
+                return Plotly.relayout(graph, update);
+            })
             .catch(console.error);
     }
 
     function intercept(event) {
-        event.preventDefault();
+        if (event.cancelable) {
+            event.preventDefault();
+        }
+
         event.stopImmediatePropagation();
     }
 
-    // ONE FINGER = CURSOR ONLY
-    // TWO FINGERS = PAN AND ZOOM
+    // IOS TOUCH START
 
-    document.addEventListener('touchstart', event => {
-        if (!mobile.matches) return;
-        if (popup.contains(event.target)) return;
+    graph.addEventListener('touchstart', event => {
+        if (!mobile.matches || dialog.open) return;
 
-        const info = graphInfo();
+        const info = graphInfo(graph);
 
-        if (!info) return;
+        if (!info || !event.touches.length) return;
 
         const touch = event.touches[0];
 
         if (
             !touchActive &&
-            (
-                !info.graph.contains(event.target) ||
-                !inside(info, touch.clientX, touch.clientY)
+            !inside(
+                info,
+                touch.clientX,
+                touch.clientY
             )
-        ) {
-            dismiss();
-            return;
-        }
+        ) return;
 
         intercept(event);
+
+        closeMobilePanels();
 
         if (!touchActive) {
             navigationUsed = false;
@@ -521,17 +1598,19 @@
             );
         }
 
-    }, { capture: true, passive: false });
+    }, {
+        capture: true,
+        passive: false
+    });
 
-    let pendingFrame = 0;
-    let latestTouches = null;
+    // IOS TOUCH MOVE
 
-    document.addEventListener('touchmove', event => {
+    graph.addEventListener('touchmove', event => {
         if (!mobile.matches || !touchActive) return;
 
         intercept(event);
 
-        const info = graphInfo();
+        const info = graphInfo(graph);
 
         if (!info) return;
 
@@ -540,14 +1619,16 @@
                 startNavigation(info, event.touches);
             }
 
-            latestTouches = Array.from(event.touches);
+            pendingUpdate =
+                navigationUpdate(event.touches);
 
             if (!pendingFrame) {
                 pendingFrame = requestAnimationFrame(() => {
                     pendingFrame = 0;
 
-                    if (gesture && latestTouches) {
-                        navigate(latestTouches);
+                    if (pendingUpdate) {
+                        applyNavigation(pendingUpdate);
+                        pendingUpdate = null;
                     }
                 });
             }
@@ -568,81 +1649,109 @@
             );
         }
 
-    }, { capture: true, passive: false });
+    }, {
+        capture: true,
+        passive: false
+    });
 
-    document.addEventListener('touchend', event => {
-        if (!touchActive) return;
+    // IOS TOUCH END
 
-        intercept(event);
-
-        if (event.touches.length === 0) {
-            touchActive = false;
-            gesture = null;
-            latestTouches = null;
-
-            if (pendingFrame) {
-                cancelAnimationFrame(pendingFrame);
-                pendingFrame = 0;
-            }
-
-            if (navigationUsed) {
-                dismiss();
-            }
-
-            navigationUsed = false;
-
-            // Single-finger readings remain visible.
-        }
-
-    }, { capture: true, passive: false });
-
-    document.addEventListener('touchcancel', () => {
+    function finishTouch() {
         touchActive = false;
-        navigationUsed = false;
-        gesture = null;
-        latestTouches = null;
 
         if (pendingFrame) {
             cancelAnimationFrame(pendingFrame);
             pendingFrame = 0;
         }
 
-        dismiss();
-
-    }, { passive: true });
-
-    // DISMISS WHEN TAPPING OUTSIDE THE GRAPH
-
-    document.addEventListener('pointerdown', event => {
-        if (popup.contains(event.target)) return;
-
-        const info = graphInfo();
-
-        if (
-            !info ||
-            !info.graph.contains(event.target) ||
-            !inside(info, event.clientX, event.clientY)
-        ) {
-            dismiss();
+        if (pendingUpdate) {
+            applyNavigation(pendingUpdate);
+            pendingUpdate = null;
         }
 
-    }, { passive: true });
+        if (navigationUsed) {
+            dismissCursor();
 
-    // CLEAR OLD CURSOR WHEN SWITCHING TESTS
+            const currentGeneration = generation;
 
-    const plotArea = document.querySelector('.plot');
+            navigationPromise.finally(() => {
+                mobileNavigating = false;
 
-    if (plotArea) {
-        const observer = new MutationObserver(() => {
-            dismiss();
-        });
+                if (
+                    currentGeneration !== generation ||
+                    !graph.isConnected ||
+                    !graph._fullLayout
+                ) return;
 
-        observer.observe(plotArea, {
-            childList: true
-        });
+                range = [
+                    ...graph._fullLayout.xaxis.range
+                ];
+
+                mobileYRanges = {};
+
+                for (const [key, axis] of Object.entries(
+                    graph._fullLayout
+                )) {
+                    if (
+                        /^yaxis\d*$/.test(key) &&
+                        Array.isArray(axis.range)
+                    ) {
+                        mobileYRanges[key] = [...axis.range];
+                    }
+                }
+
+                clearTimeout(timer);
+                timer = setTimeout(draw, 250);
+            });
+        }
+
+        gesture = null;
+        navigationUsed = false;
     }
 
-    window.addEventListener('resize', dismiss);
-    window.addEventListener('blur', dismiss);
+    graph.addEventListener('touchend', event => {
+        if (!touchActive) return;
 
-})();
+        intercept(event);
+
+        if (event.touches.length === 0) {
+            finishTouch();
+        }
+
+    }, {
+        capture: true,
+        passive: false
+    });
+
+    graph.addEventListener('touchcancel', () => {
+        if (touchActive) {
+            finishTouch();
+        }
+
+        dismissCursor();
+    });
+}
+
+// DISMISS CURSOR OUTSIDE GRAPH
+
+document.addEventListener('pointerdown', event => {
+    if (cursorPopup.contains(event.target)) return;
+
+    const graph = $('#graph');
+
+    if (!graph || !graph.contains(event.target)) {
+        dismissCursor();
+    }
+
+}, { passive: true });
+
+window.addEventListener('blur', dismissCursor);
+
+// RESET NAVIGATION WHEN CHANGING TESTS
+
+$('#open-menu').addEventListener('click', () => {
+    mobileYRanges = {};
+    mobileNavigating = false;
+});
+
+updateMobileCounts();
