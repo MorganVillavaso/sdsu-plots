@@ -17,12 +17,13 @@ let revision = 0;
 let timer;
 let previousFocus;
 let range = null;
-let cursorRequest = 0;
-let cursorTimer;
 let mobileNavigating = false;
 let mobileYRanges = {};
+let cursorState = null;
+let cursorFrame = 0;
 
 const cache = new Map();
+const downloads = new Map();
 
 async function get(path) {
     const metadata =
@@ -213,6 +214,8 @@ async function openTest(t) {
     manifest = null;
     selected.clear();
     cache.clear();
+    downloads.clear();
+
     range = null;
     mobileYRanges = {};
     mobileNavigating = false;
@@ -499,19 +502,60 @@ function renderPicked() {
     updateMobileCounts();
 }
 
-// BINARY DATA LOADING
+// FAST BINARY CACHE
+// Completed downloads are stored as actual arrays.
+// Cached readings require no asynchronous operation.
 
-async function binary(id, file) {
-    const key = id + '/' + file;
+function cacheKey(id, file) {
+    return id + '/' + file;
+}
 
-    if (cache.has(key)) {
-        const existing = cache.get(key);
+function cachedBinary(id, file) {
+    const key = cacheKey(id, file);
+
+    if (!cache.has(key)) return null;
+
+    const data = cache.get(key);
+
+    cache.delete(key);
+    cache.set(key, data);
+
+    return data;
+}
+
+function trimCache() {
+    const maxBytes = mobile.matches
+        ? 96 * 1024 * 1024
+        : 256 * 1024 * 1024;
+
+    let total = 0;
+
+    for (const data of cache.values()) {
+        total += data.x.byteLength + data.y.byteLength;
+    }
+
+    while (total > maxBytes && cache.size > 1) {
+        const key = cache.keys().next().value;
+        const data = cache.get(key);
+
+        total -= data.x.byteLength + data.y.byteLength;
 
         cache.delete(key);
-        cache.set(key, existing);
-
-        return existing;
     }
+}
+
+async function binary(id, file) {
+    const key = cacheKey(id, file);
+
+    const existing = cachedBinary(id, file);
+
+    if (existing) return existing;
+
+    if (downloads.has(key)) {
+        return downloads.get(key);
+    }
+
+    const currentGeneration = generation;
 
     const promise = (async () => {
         const r = await get(
@@ -538,37 +582,40 @@ async function binary(id, file) {
         }
 
         const d = new DataView(buf);
-        const x = [];
-        const y = [];
 
-        for (let i = 0; i < buf.byteLength; i += 16) {
-            x.push(d.getFloat64(i, true));
-            y.push(d.getFloat64(i + 8, true));
+        const length = buf.byteLength / 16;
+
+        const x = new Float64Array(length);
+        const y = new Float64Array(length);
+
+        for (let i = 0; i < length; i++) {
+            x[i] = d.getFloat64(i * 16, true);
+            y[i] = d.getFloat64(i * 16 + 8, true);
         }
 
-        return { x, y };
+        const data = { x, y };
+
+        if (currentGeneration === generation) {
+            cache.set(key, data);
+            trimCache();
+        }
+
+        return data;
     })();
 
-    cache.set(key, promise);
-
-    const cacheLimit = mobile.matches ? 30 : 100;
-
-    if (cache.size > cacheLimit) {
-        cache.delete(cache.keys().next().value);
-    }
+    downloads.set(key, promise);
 
     try {
         return await promise;
-    } catch (e) {
-        if (cache.get(key) === promise) {
-            cache.delete(key);
-        }
 
-        throw e;
+    } finally {
+        if (downloads.get(key) === promise) {
+            downloads.delete(key);
+        }
     }
 }
 
-// GRAPH DATA: OVERVIEW OR FULL RESOLUTION
+// GRAPH DATA
 
 async function traceData(id, c, r) {
     const chunks = r
@@ -631,9 +678,9 @@ async function draw() {
 
     if (!m || !graph) return;
 
-    if (!selected.size) {
-        dismissCursor();
+    dismissCursor();
 
+    if (!selected.size) {
         if (graph._fullLayout) {
             Plotly.purge(graph);
         }
@@ -1042,6 +1089,9 @@ const cursorLine = el('div');
 const cursorHeading = el('div');
 const cursorReadings = el('div');
 const cursorClose = el('button', '×');
+const cursorNote = el('div');
+
+const cursorRows = new Map();
 
 Object.assign(cursorPopup.style, {
     position: 'fixed',
@@ -1059,7 +1109,8 @@ Object.assign(cursorPopup.style, {
     overflowY: 'auto',
     boxShadow: '0 4px 15px #0006',
     pointerEvents: 'none',
-    boxSizing: 'border-box'
+    boxSizing: 'border-box',
+    fontVariantNumeric: 'tabular-nums'
 });
 
 Object.assign(cursorLine.style, {
@@ -1075,6 +1126,12 @@ Object.assign(cursorHeading.style, {
     fontWeight: 'bold',
     marginBottom: '6px',
     paddingRight: '25px'
+});
+
+Object.assign(cursorNote.style, {
+    color: '#999',
+    fontSize: '10px',
+    marginTop: '7px'
 });
 
 cursorClose.type = 'button';
@@ -1101,6 +1158,7 @@ Object.assign(cursorClose.style, {
 cursorPopup.append(
     cursorHeading,
     cursorReadings,
+    cursorNote,
     cursorClose
 );
 
@@ -1110,8 +1168,12 @@ document.body.append(
 );
 
 function dismissCursor() {
-    ++cursorRequest;
-    clearTimeout(cursorTimer);
+    cursorState = null;
+
+    if (cursorFrame) {
+        cancelAnimationFrame(cursorFrame);
+        cursorFrame = 0;
+    }
 
     cursorPopup.style.display = 'none';
     cursorLine.style.display = 'none';
@@ -1177,7 +1239,7 @@ function clamp(v, min, max) {
     return Math.max(min, Math.min(max, v));
 }
 
-// INTERPOLATE ORIGINAL RECORDED SAMPLES
+// FULL-RESOLUTION INTERPOLATION
 
 function interpolate(xs, ys, time) {
     if (!xs || !ys || !xs.length) return null;
@@ -1206,6 +1268,9 @@ function interpolate(xs, ys, time) {
         }
     }
 
+    if (time === xs[lo]) return ys[lo];
+    if (time === xs[hi]) return ys[hi];
+
     if (xs[hi] === xs[lo]) {
         return ys[lo];
     }
@@ -1217,10 +1282,9 @@ function interpolate(xs, ys, time) {
     return ys[lo] + f * (ys[hi] - ys[lo]);
 }
 
-// FULL-RESOLUTION CURSOR DATA
-// NEVER READ FROM DOWNSAMPLED GRAPH TRACES
+// FIND ORIGINAL DATA CHUNKS
 
-async function fullResolutionValue(testId, channel, time) {
+function findChunks(channel, time) {
     const chunks = channel.chunks || [];
 
     if (!chunks.length) return null;
@@ -1238,107 +1302,182 @@ async function fullResolutionValue(testId, channel, time) {
         }
     }
 
-    if (lo >= chunks.length) {
-        return null;
+    if (lo >= chunks.length) return null;
+
+    const current = chunks[lo];
+
+    if (time >= current.start) {
+        return {
+            index: lo,
+            files: [current.file]
+        };
     }
-
-    const chunk = chunks[lo];
-
-    // Read original samples from the matching chunk.
-
-    if (
-        time >= chunk.start &&
-        time <= chunk.end
-    ) {
-        const data = await binary(
-            testId,
-            chunk.file
-        );
-
-        return interpolate(
-            data.x,
-            data.y,
-            time
-        );
-    }
-
-    // Interpolate across adjacent chunk boundaries.
 
     if (lo === 0) return null;
 
-    const previous = chunks[lo - 1];
+    return {
+        index: lo,
+        files: [
+            chunks[lo - 1].file,
+            current.file
+        ]
+    };
+}
 
-    const [a, b] = await Promise.all([
-        binary(testId, previous.file),
-        binary(testId, chunk.file)
-    ]);
+// SYNCHRONOUS FULL-RESOLUTION LOOKUP
+// No debounce. No network wait for cached data.
+
+function cachedReading(testId, channel, time) {
+    const target = findChunks(channel, time);
+
+    if (!target) {
+        return {
+            ready: true,
+            value: null,
+            target: null
+        };
+    }
+
+    const parts = target.files.map(
+        file => cachedBinary(testId, file)
+    );
+
+    if (parts.some(p => !p)) {
+        return {
+            ready: false,
+            target
+        };
+    }
+
+    if (parts.length === 1) {
+        return {
+            ready: true,
+            value: interpolate(
+                parts[0].x,
+                parts[0].y,
+                time
+            ),
+            target
+        };
+    }
+
+    const a = parts[0];
+    const b = parts[1];
 
     if (!a.x.length || !b.x.length) {
-        return null;
+        return {
+            ready: true,
+            value: null,
+            target
+        };
     }
 
     const i = a.x.length - 1;
 
-    return interpolate(
-        [a.x[i], b.x[0]],
-        [a.y[i], b.y[0]],
-        time
-    );
+    return {
+        ready: true,
+        value: interpolate(
+            [a.x[i], b.x[0]],
+            [a.y[i], b.y[0]],
+            time
+        ),
+        target
+    };
 }
 
-// DISPLAY FULL-RESOLUTION FLOATING CURSOR
+// DOWNLOAD MISSING CHUNKS ONLY
 
-function showCursor(info, x, y, isTouch) {
-    if (dialog.open || !manifest) {
-        dismissCursor();
-        return;
-    }
+const cursorLoads = new Map();
+const failedChunks = new Map();
 
-    const request = ++cursorRequest;
-    const currentGeneration = generation;
-    const testId = manifest.id;
+function requestChunk(testId, file) {
+    const key = cacheKey(testId, file);
 
-    clearTimeout(cursorTimer);
+    if (
+        cache.has(key) ||
+        cursorLoads.has(key)
+    ) return;
 
-    const px = clamp(
-        x,
-        info.left,
-        info.left + info.width
-    );
+    const failedAt = failedChunks.get(key);
 
-    const time = info.xa.p2l(px - info.left);
+    if (
+        failedAt &&
+        Date.now() - failedAt < 5000
+    ) return;
 
-    if (!Number.isFinite(time)) return;
+    const g = generation;
 
-    Object.assign(cursorLine.style, {
-        display: 'block',
-        left: `${px}px`,
-        top: `${info.top}px`,
-        height: `${info.height}px`
+    const promise = binary(testId, file);
+
+    cursorLoads.set(key, promise);
+
+    promise.then(() => {
+        failedChunks.delete(key);
+
+    }).catch(error => {
+        failedChunks.set(key, Date.now());
+        console.error('Cursor download:', error);
+
+    }).finally(() => {
+        if (cursorLoads.get(key) === promise) {
+            cursorLoads.delete(key);
+        }
+
+        if (
+            g === generation &&
+            cursorState
+        ) {
+            scheduleCursorUpdate();
+        }
     });
+}
 
-    cursorHeading.textContent =
-        `Time: ${time.toFixed(6)} s`;
+// PREFETCH NEIGHBORING CHUNKS
 
+function prefetchNeighbors(testId, channel, target) {
+    if (!target) return;
+
+    const chunks = channel.chunks || [];
+
+    const candidates = [
+        chunks[target.index - 1],
+        chunks[target.index + 1]
+    ];
+
+    const maxBackground = mobile.matches ? 4 : 8;
+
+    for (const chunk of candidates) {
+        if (!chunk) continue;
+
+        if (downloads.size >= maxBackground) {
+            break;
+        }
+
+        requestChunk(testId, chunk.file);
+    }
+}
+
+// REUSE EXISTING POPUP ROWS
+// Avoid rebuilding the DOM on every mouse movement.
+
+let cursorSignature = '';
+
+function ensureCursorRows(entries) {
+    const signature = entries
+        .map(({ c, color }) => `${c.id}:${color}`)
+        .join('|');
+
+    if (signature === cursorSignature) return;
+
+    cursorSignature = signature;
+
+    cursorRows.clear();
     cursorReadings.replaceChildren();
-
-    cursorPopup.style.display = 'block';
-
-    cursorPopup.style.pointerEvents =
-        isTouch ? 'auto' : 'none';
-
-    cursorClose.style.display =
-        isTouch ? 'block' : 'none';
-
-    const entries = [...selected.values()];
-    const pending = [];
 
     for (const { c, color } of entries) {
         const row = el('div');
         const swatch = el('span');
         const reading = el('span');
-
-        const unit = measurement(c).unit;
 
         Object.assign(row.style, {
             display: 'flex',
@@ -1355,142 +1494,230 @@ function showCursor(info, x, y, isTouch) {
             background: color
         });
 
-        reading.textContent =
-            `${label(c)}: Loading…`;
-
         row.append(swatch, reading);
         cursorReadings.append(row);
 
-        pending.push({
-            channel: c,
-            reading,
-            unit
-        });
+        cursorRows.set(c.id, reading);
     }
+}
 
-    const note = el(
-        'div',
-        'Loading full-resolution readings…'
-    );
+// POSITION POPUP
 
-    Object.assign(note.style, {
-        color: '#999',
-        fontSize: '10px',
-        marginTop: '7px'
-    });
+function positionCursorPopup(state) {
+    const { px, y, isTouch } = state;
 
-    cursorReadings.append(note);
+    const w = cursorPopup.offsetWidth;
+    const h = cursorPopup.offsetHeight;
 
-    function positionPopup() {
-        const w = cursorPopup.offsetWidth;
-        const h = cursorPopup.offsetHeight;
+    let popupX;
+    let popupY;
 
-        let popupX;
-        let popupY;
+    if (isTouch) {
+        popupX = px + 18;
+        popupY = y - h - 28;
 
-        if (isTouch) {
-            popupX = px + 18;
-            popupY = y - h - 28;
-
-            if (popupX + w > window.innerWidth - 8) {
-                popupX = px - w - 18;
-            }
-
-            if (popupY < 8) {
-                popupY = y + 28;
-            }
-
-        } else {
-            popupX = px + 20;
-            popupY = y - h / 2;
-
-            if (popupX + w > window.innerWidth - 8) {
-                popupX = px - w - 20;
-            }
+        if (popupX + w > window.innerWidth - 8) {
+            popupX = px - w - 18;
         }
 
-        cursorPopup.style.left = `${
-            clamp(
-                popupX,
-                8,
-                Math.max(8, window.innerWidth - w - 8)
-            )
-        }px`;
+        if (popupY < 8) {
+            popupY = y + 28;
+        }
 
-        cursorPopup.style.top = `${
-            clamp(
-                popupY,
-                8,
-                Math.max(8, window.innerHeight - h - 8)
-            )
-        }px`;
+    } else {
+        popupX = px + 20;
+        popupY = y - h / 2;
+
+        if (popupX + w > window.innerWidth - 8) {
+            popupX = px - w - 20;
+        }
     }
 
-    positionPopup();
+    cursorPopup.style.left = `${
+        clamp(
+            popupX,
+            8,
+            Math.max(8, window.innerWidth - w - 8)
+        )
+    }px`;
 
-    function stillCurrent() {
-        return (
-            request === cursorRequest &&
-            currentGeneration === generation &&
-            manifest?.id === testId &&
-            cursorPopup.style.display !== 'none' &&
-            !dialog.open
+    cursorPopup.style.top = `${
+        clamp(
+            popupY,
+            8,
+            Math.max(8, window.innerHeight - h - 8)
+        )
+    }px`;
+}
+
+// UPDATE CURSOR AT DISPLAY FRAME RATE
+
+function scheduleCursorUpdate() {
+    if (cursorFrame) return;
+
+    cursorFrame = requestAnimationFrame(() => {
+        cursorFrame = 0;
+        updateCursorReadings();
+    });
+}
+
+function updateCursorReadings() {
+    const state = cursorState;
+
+    if (
+        !state ||
+        !manifest ||
+        state.generation !== generation ||
+        dialog.open
+    ) return;
+
+    const entries = [...selected.values()];
+
+    ensureCursorRows(entries);
+
+    cursorHeading.textContent =
+        `Time: ${state.time.toFixed(6)} s`;
+
+    let loading = false;
+    let unavailable = false;
+
+    const missing = [];
+    const prefetch = [];
+
+    for (const { c } of entries) {
+        const reading = cursorRows.get(c.id);
+
+        if (!reading) continue;
+
+        const unit = measurement(c).unit;
+
+        const result = cachedReading(
+            state.testId,
+            c,
+            state.time
         );
-    }
 
-    // Brief debounce prevents excessive network requests
-    // while the mouse or finger moves rapidly.
+        if (result.ready) {
+            const value = result.value;
 
-    cursorTimer = setTimeout(async () => {
-        if (!stillCurrent()) return;
+            const formatted =
+                value === null ||
+                !Number.isFinite(value)
+                    ? 'N/A'
+                    : `${Number(value).toPrecision(8)} ${unit}`;
 
-        const results = await Promise.all(
-            pending.map(async item => {
-                try {
-                    const value = await fullResolutionValue(
-                        testId,
-                        item.channel,
-                        time
-                    );
+            const text = `${label(c)}: ${formatted}`;
 
-                    if (!stillCurrent()) return true;
+            if (reading.textContent !== text) {
+                reading.textContent = text;
+            }
 
-                    const formatted =
-                        value === null ||
-                        !Number.isFinite(value)
-                            ? 'N/A'
-                            : `${Number(value).toPrecision(8)} ${item.unit}`;
+            prefetch.push({
+                channel: c,
+                target: result.target
+            });
 
-                    item.reading.textContent =
-                        `${label(item.channel)}: ${formatted}`;
+        } else {
+            const failed = result.target.files.some(file => {
+                const key = cacheKey(state.testId, file);
+                const at = failedChunks.get(key);
 
-                    return true;
+                return !cache.has(key) &&
+                    at &&
+                    Date.now() - at < 5000;
+            });
 
-                } catch (error) {
-                    if (stillCurrent()) {
-                        item.reading.textContent =
-                            `${label(item.channel)}: Data unavailable`;
-                    }
+            if (failed) {
+                unavailable = true;
 
-                    console.error(
-                        'Cursor data error:',
-                        error
-                    );
+                reading.textContent =
+                    `${label(c)}: Data unavailable`;
 
-                    return false;
+            } else {
+                loading = true;
+
+                reading.textContent =
+                    `${label(c)}: Loading…`;
+            }
+
+            for (const file of result.target.files) {
+                if (!cache.has(cacheKey(state.testId, file))) {
+                    missing.push(file);
                 }
-            })
-        );
+            }
+        }
+    }
 
-        if (!stillCurrent()) return;
+    // Prioritize data required at the current timestamp.
 
-        note.textContent = results.every(Boolean)
-            ? 'Full-resolution data · interpolated at cursor time'
-            : 'Some full-resolution readings unavailable';
+    for (const file of missing) {
+        requestChunk(state.testId, file);
+    }
 
-        positionPopup();
+    // Prefetch nearby data after current readings are ready.
 
-    }, 40);
+    if (!loading) {
+        for (const item of prefetch) {
+            prefetchNeighbors(
+                state.testId,
+                item.channel,
+                item.target
+            );
+        }
+    }
+
+    cursorNote.textContent = loading
+        ? 'Downloading original samples…'
+        : unavailable
+            ? 'Some original samples unavailable'
+            : 'Full-resolution data · interpolated';
+
+    positionCursorPopup(state);
+}
+
+// DISPLAY FLOATING CURSOR
+
+function showCursor(info, x, y, isTouch) {
+    if (dialog.open || !manifest) {
+        dismissCursor();
+        return;
+    }
+
+    const px = clamp(
+        x,
+        info.left,
+        info.left + info.width
+    );
+
+    const time = info.xa.p2l(px - info.left);
+
+    if (!Number.isFinite(time)) return;
+
+    cursorState = {
+        generation,
+        testId: manifest.id,
+        time,
+        px,
+        y,
+        isTouch
+    };
+
+    Object.assign(cursorLine.style, {
+        display: 'block',
+        left: `${px}px`,
+        top: `${info.top}px`,
+        height: `${info.height}px`
+    });
+
+    cursorPopup.style.display = 'block';
+
+    cursorPopup.style.pointerEvents =
+        isTouch ? 'auto' : 'none';
+
+    cursorClose.style.display =
+        isTouch ? 'block' : 'none';
+
+    scheduleCursorUpdate();
 }
 
 // GRAPH-SPECIFIC INTERACTION
