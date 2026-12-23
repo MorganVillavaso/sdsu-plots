@@ -17,6 +17,10 @@ let revision = 0;
 let timer;
 let previousFocus;
 let range = null;
+let cursorRequest = 0;
+let cursorTimer;
+let mobileNavigating = false;
+let mobileYRanges = {};
 
 const cache = new Map();
 
@@ -210,6 +214,8 @@ async function openTest(t) {
     selected.clear();
     cache.clear();
     range = null;
+    mobileYRanges = {};
+    mobileNavigating = false;
 
     channelList.replaceChildren();
     picked.replaceChildren();
@@ -499,7 +505,12 @@ async function binary(id, file) {
     const key = id + '/' + file;
 
     if (cache.has(key)) {
-        return cache.get(key);
+        const existing = cache.get(key);
+
+        cache.delete(key);
+        cache.set(key, existing);
+
+        return existing;
     }
 
     const promise = (async () => {
@@ -549,10 +560,15 @@ async function binary(id, file) {
     try {
         return await promise;
     } catch (e) {
-        cache.delete(key);
+        if (cache.get(key) === promise) {
+            cache.delete(key);
+        }
+
         throw e;
     }
 }
+
+// GRAPH DATA: OVERVIEW OR FULL RESOLUTION
 
 async function traceData(id, c, r) {
     const chunks = r
@@ -603,9 +619,6 @@ async function traceData(id, c, r) {
 }
 
 // PLOT RENDERING
-
-let mobileNavigating = false;
-let mobileYRanges = {};
 
 async function draw() {
     const rev = ++revision;
@@ -740,7 +753,8 @@ async function draw() {
 
                         meta: {
                             unit: a.unit,
-                            detail: d.detail
+                            detail: d.detail,
+                            channelId: c.id
                         },
 
                         line: {
@@ -838,8 +852,8 @@ async function draw() {
         ) return;
 
         status.textContent = data.every(d => d.detail)
-            ? 'Full-resolution samples in view'
-            : 'Overview data • Zoom in for full resolution';
+            ? 'Full-resolution graph and cursor'
+            : 'Overview graph • Full-resolution cursor';
 
         graph.removeAllListeners('plotly_relayout');
 
@@ -1096,6 +1110,9 @@ document.body.append(
 );
 
 function dismissCursor() {
+    ++cursorRequest;
+    clearTimeout(cursorTimer);
+
     cursorPopup.style.display = 'none';
     cursorLine.style.display = 'none';
 }
@@ -1160,7 +1177,7 @@ function clamp(v, min, max) {
     return Math.max(min, Math.min(max, v));
 }
 
-// INTERPOLATE DISPLAYED DATA
+// INTERPOLATE ORIGINAL RECORDED SAMPLES
 
 function interpolate(xs, ys, time) {
     if (!xs || !ys || !xs.length) return null;
@@ -1200,13 +1217,88 @@ function interpolate(xs, ys, time) {
     return ys[lo] + f * (ys[hi] - ys[lo]);
 }
 
-// DISPLAY FLOATING CURSOR
+// FULL-RESOLUTION CURSOR DATA
+// NEVER READ FROM DOWNSAMPLED GRAPH TRACES
+
+async function fullResolutionValue(testId, channel, time) {
+    const chunks = channel.chunks || [];
+
+    if (!chunks.length) return null;
+
+    let lo = 0;
+    let hi = chunks.length;
+
+    while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+
+        if (chunks[mid].end < time) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (lo >= chunks.length) {
+        return null;
+    }
+
+    const chunk = chunks[lo];
+
+    // Read original samples from the matching chunk.
+
+    if (
+        time >= chunk.start &&
+        time <= chunk.end
+    ) {
+        const data = await binary(
+            testId,
+            chunk.file
+        );
+
+        return interpolate(
+            data.x,
+            data.y,
+            time
+        );
+    }
+
+    // Interpolate across adjacent chunk boundaries.
+
+    if (lo === 0) return null;
+
+    const previous = chunks[lo - 1];
+
+    const [a, b] = await Promise.all([
+        binary(testId, previous.file),
+        binary(testId, chunk.file)
+    ]);
+
+    if (!a.x.length || !b.x.length) {
+        return null;
+    }
+
+    const i = a.x.length - 1;
+
+    return interpolate(
+        [a.x[i], b.x[0]],
+        [a.y[i], b.y[0]],
+        time
+    );
+}
+
+// DISPLAY FULL-RESOLUTION FLOATING CURSOR
 
 function showCursor(info, x, y, isTouch) {
-    if (dialog.open) {
+    if (dialog.open || !manifest) {
         dismissCursor();
         return;
     }
+
+    const request = ++cursorRequest;
+    const currentGeneration = generation;
+    const testId = manifest.id;
+
+    clearTimeout(cursorTimer);
 
     const px = clamp(
         x,
@@ -1230,24 +1322,23 @@ function showCursor(info, x, y, isTouch) {
 
     cursorReadings.replaceChildren();
 
-    let approximate = false;
+    cursorPopup.style.display = 'block';
 
-    for (const trace of info.graph.data) {
-        const value = interpolate(
-            trace.x,
-            trace.y,
-            time
-        );
+    cursorPopup.style.pointerEvents =
+        isTouch ? 'auto' : 'none';
 
-        const unit = trace.meta?.unit || '';
+    cursorClose.style.display =
+        isTouch ? 'block' : 'none';
 
-        if (!trace.meta?.detail) {
-            approximate = true;
-        }
+    const entries = [...selected.values()];
+    const pending = [];
 
+    for (const { c, color } of entries) {
         const row = el('div');
         const swatch = el('span');
         const reading = el('span');
+
+        const unit = measurement(c).unit;
 
         Object.assign(row.style, {
             display: 'flex',
@@ -1261,26 +1352,25 @@ function showCursor(info, x, y, isTouch) {
             width: '16px',
             height: '3px',
             flexShrink: '0',
-            background: trace.line?.color || '#fff'
+            background: color
         });
 
-        const formatted =
-            value === null || !Number.isFinite(value)
-                ? 'N/A'
-                : `${Number(value).toPrecision(6)} ${unit}`;
-
         reading.textContent =
-            `${trace.name}: ${formatted}`;
+            `${label(c)}: Loading…`;
 
         row.append(swatch, reading);
         cursorReadings.append(row);
+
+        pending.push({
+            channel: c,
+            reading,
+            unit
+        });
     }
 
     const note = el(
         'div',
-        approximate
-            ? 'Approximate · overview data'
-            : 'Interpolated at cursor time'
+        'Loading full-resolution readings…'
     );
 
     Object.assign(note.style, {
@@ -1291,56 +1381,116 @@ function showCursor(info, x, y, isTouch) {
 
     cursorReadings.append(note);
 
-    cursorPopup.style.display = 'block';
+    function positionPopup() {
+        const w = cursorPopup.offsetWidth;
+        const h = cursorPopup.offsetHeight;
 
-    cursorPopup.style.pointerEvents =
-        isTouch ? 'auto' : 'none';
+        let popupX;
+        let popupY;
 
-    cursorClose.style.display =
-        isTouch ? 'block' : 'none';
+        if (isTouch) {
+            popupX = px + 18;
+            popupY = y - h - 28;
 
-    const w = cursorPopup.offsetWidth;
-    const h = cursorPopup.offsetHeight;
+            if (popupX + w > window.innerWidth - 8) {
+                popupX = px - w - 18;
+            }
 
-    let popupX;
-    let popupY;
+            if (popupY < 8) {
+                popupY = y + 28;
+            }
 
-    if (isTouch) {
-        popupX = px + 18;
-        popupY = y - h - 28;
+        } else {
+            popupX = px + 20;
+            popupY = y - h / 2;
 
-        if (popupX + w > window.innerWidth - 8) {
-            popupX = px - w - 18;
+            if (popupX + w > window.innerWidth - 8) {
+                popupX = px - w - 20;
+            }
         }
 
-        if (popupY < 8) {
-            popupY = y + 28;
-        }
+        cursorPopup.style.left = `${
+            clamp(
+                popupX,
+                8,
+                Math.max(8, window.innerWidth - w - 8)
+            )
+        }px`;
 
-    } else {
-        popupX = px + 20;
-        popupY = y - h / 2;
-
-        if (popupX + w > window.innerWidth - 8) {
-            popupX = px - w - 20;
-        }
+        cursorPopup.style.top = `${
+            clamp(
+                popupY,
+                8,
+                Math.max(8, window.innerHeight - h - 8)
+            )
+        }px`;
     }
 
-    cursorPopup.style.left = `${
-        clamp(
-            popupX,
-            8,
-            Math.max(8, window.innerWidth - w - 8)
-        )
-    }px`;
+    positionPopup();
 
-    cursorPopup.style.top = `${
-        clamp(
-            popupY,
-            8,
-            Math.max(8, window.innerHeight - h - 8)
-        )
-    }px`;
+    function stillCurrent() {
+        return (
+            request === cursorRequest &&
+            currentGeneration === generation &&
+            manifest?.id === testId &&
+            cursorPopup.style.display !== 'none' &&
+            !dialog.open
+        );
+    }
+
+    // Brief debounce prevents excessive network requests
+    // while the mouse or finger moves rapidly.
+
+    cursorTimer = setTimeout(async () => {
+        if (!stillCurrent()) return;
+
+        const results = await Promise.all(
+            pending.map(async item => {
+                try {
+                    const value = await fullResolutionValue(
+                        testId,
+                        item.channel,
+                        time
+                    );
+
+                    if (!stillCurrent()) return true;
+
+                    const formatted =
+                        value === null ||
+                        !Number.isFinite(value)
+                            ? 'N/A'
+                            : `${Number(value).toPrecision(8)} ${item.unit}`;
+
+                    item.reading.textContent =
+                        `${label(item.channel)}: ${formatted}`;
+
+                    return true;
+
+                } catch (error) {
+                    if (stillCurrent()) {
+                        item.reading.textContent =
+                            `${label(item.channel)}: Data unavailable`;
+                    }
+
+                    console.error(
+                        'Cursor data error:',
+                        error
+                    );
+
+                    return false;
+                }
+            })
+        );
+
+        if (!stillCurrent()) return;
+
+        note.textContent = results.every(Boolean)
+            ? 'Full-resolution data · interpolated at cursor time'
+            : 'Some full-resolution readings unavailable';
+
+        positionPopup();
+
+    }, 40);
 }
 
 // GRAPH-SPECIFIC INTERACTION
@@ -1675,13 +1825,13 @@ function installCursorEvents(graph) {
             const currentGeneration = generation;
 
             navigationPromise.finally(() => {
-                mobileNavigating = false;
-
                 if (
                     currentGeneration !== generation ||
                     !graph.isConnected ||
                     !graph._fullLayout
                 ) return;
+
+                mobileNavigating = false;
 
                 range = [
                     ...graph._fullLayout.xaxis.range
@@ -1747,11 +1897,6 @@ document.addEventListener('pointerdown', event => {
 
 window.addEventListener('blur', dismissCursor);
 
-// RESET NAVIGATION WHEN CHANGING TESTS
-
-$('#open-menu').addEventListener('click', () => {
-    mobileYRanges = {};
-    mobileNavigating = false;
-});
+// INITIALIZE
 
 updateMobileCounts();
