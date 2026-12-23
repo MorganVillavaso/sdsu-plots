@@ -2180,3 +2180,344 @@ window.addEventListener('blur', dismissCursor);
 // INITIALIZE
 
 updateMobileCounts();
+
+// PEAK SNAP CURSOR
+
+let snapMode = 'normal';
+let snapReference = '';
+let snapSequence = 0;
+let snapPending = null;
+let snapRunning = false;
+
+const originalDismiss = dismissCursor;
+
+dismissCursor = function () {
+    ++snapSequence;
+    snapPending = null;
+    originalDismiss();
+};
+
+const originalRenderPicked = renderPicked;
+
+renderPicked = function () {
+    originalRenderPicked();
+
+    const status = $('#plot-status');
+    if (!status) return;
+
+    let toolbar = $('#cursor-toolbar');
+
+    if (!toolbar) {
+        toolbar = el('div');
+        toolbar.id = 'cursor-toolbar';
+
+        Object.assign(toolbar.style, {
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '8px',
+            alignItems: 'center',
+            padding: '4px 8px',
+            fontSize: '12px'
+        });
+
+        const modeSelect = el('select');
+        modeSelect.id = 'cursor-mode';
+        modeSelect.setAttribute(
+            'aria-label',
+            'Cursor mode'
+        );
+
+        for (const [value, name] of [
+            ['normal', 'Normal'],
+            ['max', 'Max Snap'],
+            ['min', 'Min Snap']
+        ]) {
+            const option = el('option', name);
+            option.value = value;
+            modeSelect.append(option);
+        }
+
+        modeSelect.value = snapMode;
+
+        modeSelect.onchange = () => {
+            snapMode = modeSelect.value;
+            dismissCursor();
+        };
+
+        const ref = el('select');
+        ref.id = 'cursor-reference';
+
+        ref.setAttribute(
+            'aria-label',
+            'Peak reference channel'
+        );
+
+        ref.onchange = () => {
+            snapReference = ref.value;
+            dismissCursor();
+        };
+
+        toolbar.append(
+            el('span', 'Cursor:'),
+            modeSelect,
+            el('span', 'Reference:'),
+            ref
+        );
+
+        status.after(toolbar);
+    }
+
+    const ref = $('#cursor-reference');
+
+    ref.replaceChildren();
+
+    if (!selected.has(snapReference)) {
+        snapReference =
+            selected.keys().next().value || '';
+    }
+
+    for (const { c } of selected.values()) {
+        const option = el('option', label(c));
+        option.value = c.id;
+        ref.append(option);
+    }
+
+    ref.value = snapReference;
+    ref.disabled = !selected.size;
+};
+
+function lowerSampleBound(xs, t) {
+    let lo = 0;
+    let hi = xs.length;
+
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+
+        if (xs[mid] < t) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    return lo;
+}
+
+function choosePeak(parts, low, high, center, mode) {
+    let best = null;
+
+    for (const { x, y } of parts) {
+        for (
+            let i = lowerSampleBound(x, low);
+            i < x.length && x[i] <= high;
+            i++
+        ) {
+            if (!Number.isFinite(y[i])) continue;
+
+            const better =
+                !best ||
+                (
+                    mode === 'max'
+                        ? y[i] > best.value
+                        : y[i] < best.value
+                ) ||
+                (
+                    y[i] === best.value &&
+                    Math.abs(x[i] - center) <
+                    Math.abs(best.time - center)
+                );
+
+            if (better) {
+                best = {
+                    time: x[i],
+                    value: y[i]
+                };
+            }
+        }
+    }
+
+    return best;
+}
+
+const originalShowCursor = showCursor;
+
+showCursor = function (info, x, y, isTouch) {
+    if (
+        snapMode === 'normal' ||
+        !selected.has(snapReference)
+    ) {
+        ++snapSequence;
+        snapPending = null;
+
+        originalShowCursor(info, x, y, isTouch);
+        return;
+    }
+
+    if (!manifest || dialog.open) return;
+
+    const px =
+        clamp(x, info.left, info.left + info.width)
+        - info.left;
+
+    const center = info.xa.p2l(px);
+
+    const a = info.xa.p2l(
+        Math.max(0, px - 5)
+    );
+
+    const b = info.xa.p2l(
+        Math.min(info.width, px + 5)
+    );
+
+    if (![center, a, b].every(Number.isFinite)) {
+        return;
+    }
+
+    snapPending = {
+        seq: ++snapSequence,
+        g: generation,
+        id: manifest.id,
+        c: selected.get(snapReference).c,
+        mode: snapMode,
+        info,
+        x,
+        y,
+        isTouch,
+        center,
+        low: Math.min(a, b),
+        high: Math.max(a, b)
+    };
+
+    if (!snapRunning) {
+        processSnap();
+    }
+};
+
+async function processSnap() {
+    snapRunning = true;
+
+    try {
+        while (snapPending) {
+            const q = snapPending;
+            snapPending = null;
+
+            const chunks = q.c.chunks.filter(
+                k =>
+                    k.end >= q.low &&
+                    k.start <= q.high
+            );
+
+            let best = null;
+            let failed = false;
+
+            try {
+                for (
+                    let i = 0;
+                    i < chunks.length;
+                    i += 4
+                ) {
+                    const parts = await Promise.all(
+                        chunks.slice(i, i + 4).map(
+                            k => binary(q.id, k.file)
+                        )
+                    );
+
+                    if (q.seq !== snapSequence) break;
+
+                    const p = choosePeak(
+                        parts,
+                        q.low,
+                        q.high,
+                        q.center,
+                        q.mode
+                    );
+
+                    if (
+                        p &&
+                        (
+                            !best ||
+                            (
+                                q.mode === 'max'
+                                    ? p.value > best.value
+                                    : p.value < best.value
+                            ) ||
+                            (
+                                p.value === best.value &&
+                                Math.abs(p.time - q.center) <
+                                Math.abs(best.time - q.center)
+                            )
+                        )
+                    ) {
+                        best = p;
+                    }
+                }
+            } catch (e) {
+                failed = true;
+                best = null;
+                console.error('Peak snap:', e);
+            }
+
+            if (
+                q.seq !== snapSequence ||
+                q.g !== generation ||
+                dialog.open ||
+                !q.info.graph.isConnected
+            ) {
+                continue;
+            }
+
+            const px = best
+                ? q.info.left +
+                  q.info.xa.l2p(best.time)
+                : q.x;
+
+            originalShowCursor(
+                q.info,
+                px,
+                q.y,
+                q.isTouch
+            );
+
+            if (cursorState) {
+                if (best) {
+                    cursorState.time = best.time;
+                }
+
+                cursorState.snapLabel = failed
+                    ? 'Peak search unavailable — nearest sample'
+                    : best
+                        ? `${
+                            q.mode === 'max'
+                                ? 'Max'
+                                : 'Min'
+                        } Snap · ${q.c.name}`
+                        : 'No sample in snap window — nearest sample';
+
+                scheduleCursorUpdate();
+            }
+        }
+    } finally {
+        snapRunning = false;
+    }
+}
+
+const originalUpdateReadings = updateCursorReadings;
+
+updateCursorReadings = function () {
+    originalUpdateReadings();
+
+    if (cursorState?.snapLabel) {
+        cursorHeading.textContent =
+            `${cursorState.snapLabel} | Time: ${
+                cursorState.time.toFixed(6)
+            } s`;
+
+        positionCursorPopup(cursorState);
+    }
+};
+
+window.addEventListener('blur', () => {
+    dismissCursor();
+});
+
+// END PEAK SNAP CURSOR
