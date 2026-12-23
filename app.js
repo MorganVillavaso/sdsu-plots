@@ -21,8 +21,25 @@ let range = null;
 const cache = new Map();
 
 async function get(path) {
-    const r = await fetch(API + path);
-    if (!r.ok) throw Error(`HTTP ${r.status}: ${path}`);
+    const metadata =
+        path.startsWith('/tests') ||
+        path.includes('manifest.json');
+
+    const url = API + path + (
+        metadata
+            ? (path.includes('?') ? '&' : '?') +
+              '_fresh=' + Date.now()
+            : ''
+    );
+
+    const r = await fetch(url, {
+        cache: metadata ? 'no-store' : 'default'
+    });
+
+    if (!r.ok) {
+        throw Error(`HTTP ${r.status}: ${path}`);
+    }
+
     return r;
 }
 
@@ -38,13 +55,17 @@ function showTests() {
     count.textContent = `${tests.length} tests`;
 
     for (const t of tests.filter(t =>
-        t.name.toLowerCase().includes(search.value.toLowerCase())
+        t.name.toLowerCase().includes(
+            search.value.toLowerCase()
+        )
     )) {
         const b = el('button', undefined, 'test-item');
+
         b.append(
             el('strong', t.name),
             el('small', `${t.channels} channels`)
         );
+
         b.onclick = () => openTest(t);
         results.append(b);
     }
@@ -59,6 +80,7 @@ async function openTests() {
     search.value = '';
     dialog.showModal();
     search.focus();
+
     results.textContent = 'Loading tests…';
 
     try {
@@ -68,16 +90,20 @@ async function openTests() {
         do {
             const p = await (
                 await get('/tests' + (
-                    cursor ? '?cursor=' + encodeURIComponent(cursor) : ''
+                    cursor
+                        ? '?cursor=' + encodeURIComponent(cursor)
+                        : ''
                 ))
             ).json();
 
             loaded.push(...p.tests);
             cursor = p.nextCursor;
+
         } while (cursor);
 
         tests = loaded;
         showTests();
+
     } catch (e) {
         results.textContent = e.message;
     }
@@ -86,9 +112,12 @@ async function openTests() {
 $('#open-menu').onclick = openTests;
 $('#open-center').onclick = openTests;
 $('#close-menu').onclick = () => dialog.close();
+
 search.oninput = showTests;
 
-dialog.addEventListener('close', () => previousFocus?.focus());
+dialog.addEventListener('close', () => {
+    previousFocus?.focus();
+});
 
 const channelSearch = $('.search-wrap input');
 const channelList = el('div', undefined, 'channel-list');
@@ -109,11 +138,13 @@ for (const [v, t] of [
 }
 
 mode.disabled = true;
+
 $('.search-wrap').append(mode);
 
 channelSearch.oninput = mode.onchange = renderChannels;
 
 const picked = el('div', undefined, 'picked-list');
+
 $('.plotted .sidebar-note').replaceWith(picked);
 
 const colors = [
@@ -129,10 +160,12 @@ const colors = [
 
 async function openTest(t) {
     const g = ++generation;
+
     ++revision;
     clearTimeout(timer);
 
     dialog.close();
+
     manifest = null;
     selected.clear();
     cache.clear();
@@ -147,23 +180,39 @@ async function openTest(t) {
     channelSearch.disabled = mode.disabled = true;
 
     const area = $('.plot');
-    area.replaceChildren(el('p', 'Loading test…'));
+    const oldGraph = $('#graph');
+
+    if (oldGraph && oldGraph._fullLayout) {
+        Plotly.purge(oldGraph);
+    }
+
+    area.replaceChildren(
+        el('p', 'Loading test…')
+    );
 
     try {
         const m = await (
-            await get(`/data/${encodeURIComponent(t.id)}/manifest.json`)
+            await get(
+                `/data/${encodeURIComponent(t.id)}/manifest.json`
+            )
         ).json();
 
         if (g !== generation) return;
 
         manifest = m;
+
         channelSearch.disabled = mode.disabled = false;
         channelSearch.value = '';
         mode.value = 'scaled';
 
         area.replaceChildren();
 
-        const heading = el('h2', m.name, 'plot-title');
+        const heading = el(
+            'h2',
+            m.name,
+            'plot-title'
+        );
+
         const status = el(
             'div',
             'Select channels to plot.',
@@ -172,7 +221,12 @@ async function openTest(t) {
 
         status.id = 'plot-status';
 
-        const graph = el('div', undefined, 'graph');
+        const graph = el(
+            'div',
+            undefined,
+            'graph'
+        );
+
         graph.id = 'graph';
 
         area.append(heading, status, graph);
@@ -182,7 +236,9 @@ async function openTest(t) {
 
     } catch (e) {
         if (g === generation) {
-            area.replaceChildren(el('p', e.message));
+            area.replaceChildren(
+                el('p', e.message)
+            );
         }
     }
 }
@@ -191,29 +247,50 @@ function label(c) {
     return `${c.name} (${c.mode})`;
 }
 
+function nextColor() {
+    const used = new Set(
+        [...selected.values()].map(v => v.color)
+    );
+
+    return colors.find(c => !used.has(c)) ||
+        colors[selected.size % colors.length];
+}
+
 function renderChannels() {
     channelList.replaceChildren();
+
     if (!manifest) return;
 
     const q = channelSearch.value.toLowerCase();
 
     const cs = manifest.channels.filter(c =>
-        (mode.value === 'all' || c.mode === mode.value) &&
-        `${c.name} ${c.column} ${c.group}`.toLowerCase().includes(q)
+        (mode.value === 'all' ||
+         c.mode === mode.value) &&
+        `${c.name} ${c.column} ${c.group}`
+            .toLowerCase()
+            .includes(q)
     );
 
     $('.channels h2 span').textContent = cs.length;
 
     for (const group of ['PT', 'LC', 'TC']) {
         const items = cs.filter(c => c.group === group);
+
         if (!items.length) continue;
 
-        channelList.append(el('h3', group, 'group-title'));
+        channelList.append(
+            el('h3', group, 'group-title')
+        );
 
         for (const c of items) {
-            const b = el('button', label(c), 'channel-button');
+            const b = el(
+                'button',
+                label(c),
+                'channel-button'
+            );
 
             b.title = c.column;
+
             b.setAttribute(
                 'aria-pressed',
                 String(selected.has(c.id))
@@ -225,7 +302,7 @@ function renderChannels() {
                 } else {
                     selected.set(c.id, {
                         c,
-                        color: colors[selected.size % colors.length]
+                        color: nextColor()
                     });
                 }
 
@@ -239,8 +316,7 @@ function renderChannels() {
     }
 }
 
-// Resolve physical measurement units.
-// Older manifests may only contain "Raw" or "Scaled".
+// PHYSICAL MEASUREMENT UNITS
 
 function measurement(c) {
     const col = c.column || '';
@@ -279,7 +355,10 @@ function measurement(c) {
     if (c.group === 'PT' && c.mode === 'scaled') {
         const name = c.name.trim();
 
-        if (/^(?:Fuel Supply|Ox Supply|Fuel Pilot|Ox Pilot|Fuel Tank [12]|Ox Tank (?:[12]|Top)|Fuel Feed|Ox Feed|Purge|Fuel Fill Tank|Main Fuel Line|Main Ox Line|Chamber (?:Bottom|Left|Right|Top)|Engine (?:Dome|Chamber)|Regen IN\s*[12]?|Regen Out)$/i.test(name)) {
+        if (
+            /^psi$/i.test(c.unit || '') ||
+            /^(?:Fuel Supply|Ox Supply|Fuel Pilot|Ox Pilot|Fuel Tank [12]|Ox Tank (?:[12]|Top)|Fuel Feed|Ox Feed|Purge|Fuel Fill Tank|Main Fuel Line|Main Ox Line|Chamber (?:Bottom|Left|Right|Top)|Engine (?:Dome|Chamber)|Regen IN\s*[12]?|Regen Out)$/i.test(name)
+        ) {
             return {
                 key: 'psi',
                 title: 'Pressure (PSI)',
@@ -292,17 +371,18 @@ function measurement(c) {
 
     return {
         key: 'other:' + unit,
+
         title: unit === 'Scaled'
             ? 'Scaled value (unit unverified)'
             : `Recorded value (${unit})`,
+
         unit: unit === 'Scaled'
             ? 'unit unverified'
             : unit
     };
 }
 
-// The most recently selected measurement type
-// becomes the primary Y-axis.
+// MOST RECENT MEASUREMENT TYPE BECOMES PRIMARY
 
 function axesFor(entries) {
     const axes = new Map();
@@ -342,6 +422,7 @@ function renderPicked() {
 
         b.onclick = () => {
             selected.delete(c.id);
+
             renderChannels();
             renderPicked();
             draw();
@@ -351,7 +432,7 @@ function renderPicked() {
     }
 }
 
-// Download and cache compressed binary data.
+// DOWNLOAD AND CACHE BINARY SENSOR DATA
 
 async function binary(id, file) {
     const key = id + '/' + file;
@@ -367,13 +448,16 @@ async function binary(id, file) {
         );
 
         let buf = await r.arrayBuffer();
+
         const bytes = new Uint8Array(buf);
 
         if (bytes[0] === 31 && bytes[1] === 139) {
             buf = await new Response(
                 new Blob([buf])
                     .stream()
-                    .pipeThrough(new DecompressionStream('gzip'))
+                    .pipeThrough(
+                        new DecompressionStream('gzip')
+                    )
             ).arrayBuffer();
         }
 
@@ -382,6 +466,7 @@ async function binary(id, file) {
         }
 
         const d = new DataView(buf);
+
         const x = [];
         const y = [];
 
@@ -391,6 +476,7 @@ async function binary(id, file) {
         }
 
         return { x, y };
+
     })();
 
     cache.set(key, promise);
@@ -401,18 +487,20 @@ async function binary(id, file) {
 
     try {
         return await promise;
+
     } catch (e) {
         cache.delete(key);
         throw e;
     }
 }
 
-// Automatically switch between overview and full resolution.
+// AUTOMATIC FULL-RESOLUTION LOADING
 
 async function traceData(id, c, r) {
     const chunks = r
         ? c.chunks.filter(k =>
-            k.end >= r[0] && k.start <= r[1]
+            k.end >= r[0] &&
+            k.start <= r[1]
         )
         : [];
 
@@ -434,7 +522,10 @@ async function traceData(id, c, r) {
 
     for (const p of parts) {
         for (let i = 0; i < p.x.length; i++) {
-            if (p.x[i] >= r[0] && p.x[i] <= r[1]) {
+            if (
+                p.x[i] >= r[0] &&
+                p.x[i] <= r[1]
+            ) {
                 points.push([p.x[i], p.y[i]]);
             }
         }
@@ -449,22 +540,29 @@ async function traceData(id, c, r) {
     };
 }
 
-// Render the graph with dynamic Y-axes.
+// GRAPH RENDERING
 
 async function draw() {
     const rev = ++revision;
     const g = generation;
     const m = manifest;
     const r = range && [...range];
+
     const graph = $('#graph');
     const status = $('#plot-status');
 
     if (!m || !graph) return;
 
     if (!selected.size) {
-        Plotly.purge(graph);
+        if (graph._fullLayout) {
+            Plotly.purge(graph);
+        }
+
         graph.replaceChildren();
-        status.textContent = 'Select channels to plot.';
+
+        status.textContent =
+            'Select channels to plot.';
+
         return;
     }
 
@@ -483,34 +581,44 @@ async function draw() {
         );
 
         const left = step * Math.floor(extra / 2);
-        const right = 1 - step * Math.ceil(extra / 2);
+
+        const right =
+            1 - step * Math.ceil(extra / 2);
 
         for (const a of axes.values()) {
             const i = a.index;
 
-            const side = i === 1 || i % 2 === 1
-                ? 'left'
-                : 'right';
+            const side =
+                i === 1 || i % 2 === 1
+                    ? 'left'
+                    : 'right';
 
             const position = side === 'left'
                 ? left - step * Math.floor((i - 1) / 2)
                 : right + step * Math.floor((i - 2) / 2);
 
-            axisLayout[i === 1 ? 'yaxis' : 'yaxis' + i] = {
+            axisLayout[
+                i === 1 ? 'yaxis' : 'yaxis' + i
+            ] = {
                 title: {
                     text: a.title,
-                    font: { color: a.color },
+                    font: {
+                        color: a.color
+                    },
                     standoff: 8
                 },
+
                 tickfont: {
                     color: a.color
                 },
+
                 autorange: true,
                 showgrid: i === 1,
                 gridcolor: '#383838',
                 zeroline: false,
                 automargin: true,
                 side,
+
                 ...(i === 1 ? {} : {
                     overlaying: 'y',
                     anchor: 'free',
@@ -525,24 +633,34 @@ async function draw() {
         const data = await Promise.all(
             entries.map(async ({ c, color }) => {
                 const d = await traceData(m.id, c, r);
-                const a = axes.get(measurement(c).key);
+
+                const a = axes.get(
+                    measurement(c).key
+                );
 
                 return {
                     detail: d.detail,
+
                     trace: {
                         x: d.x,
                         y: d.y,
+
                         name: label(c),
+
                         type: 'scattergl',
                         mode: 'lines',
+
                         yaxis: a.index === 1
                             ? 'y'
                             : 'y' + a.index,
+
                         showlegend: false,
+
                         line: {
                             color,
                             width: 1.4
                         },
+
                         hovertemplate:
                             `%{x:.6f} s<br>` +
                             `%{y:.6g} ${a.unit}` +
@@ -552,11 +670,16 @@ async function draw() {
             })
         );
 
-        if (rev !== revision || g !== generation) return;
+        if (
+            rev !== revision ||
+            g !== generation
+        ) return;
 
         await Plotly.react(
             graph,
+
             data.map(d => d.trace),
+
             {
                 paper_bgcolor: '#1e1e1e',
                 plot_bgcolor: '#1e1e1e',
@@ -574,7 +697,9 @@ async function draw() {
 
                 xaxis: {
                     domain: [left, right],
+
                     hoverformat: '.6f',
+
                     showspikes: true,
                     spikemode: 'across',
                     spikesnap: 'cursor',
@@ -605,12 +730,14 @@ async function draw() {
                 },
 
                 dragmode: 'zoom',
+
                 showlegend: false,
 
                 uirevision:
                     String(g) + ':' +
                     [...axes.keys()].join('|')
             },
+
             {
                 responsive: true,
                 scrollZoom: true,
@@ -618,7 +745,10 @@ async function draw() {
             }
         );
 
-        if (rev !== revision || g !== generation) return;
+        if (
+            rev !== revision ||
+            g !== generation
+        ) return;
 
         status.textContent = data.every(d => d.detail)
             ? 'Full-resolution samples in view'
@@ -629,6 +759,7 @@ async function draw() {
         graph.on('plotly_relayout', e => {
             if (e['xaxis.autorange']) {
                 range = null;
+
             } else if (
                 e['xaxis.range[0]'] !== undefined &&
                 e['xaxis.range[1]'] !== undefined
@@ -637,19 +768,28 @@ async function draw() {
                     Number(e['xaxis.range[0]']),
                     Number(e['xaxis.range[1]'])
                 ];
-            } else if (Array.isArray(e['xaxis.range'])) {
+
+            } else if (
+                Array.isArray(e['xaxis.range'])
+            ) {
                 range = e['xaxis.range'].map(Number);
+
             } else {
                 return;
             }
 
             clearTimeout(timer);
+
             timer = setTimeout(draw, 250);
         });
 
     } catch (e) {
-        if (rev === revision && g === generation) {
-            status.textContent = 'Plot error: ' + e.message;
+        if (
+            rev === revision &&
+            g === generation
+        ) {
+            status.textContent =
+                'Plot error: ' + e.message;
         }
     }
 }
