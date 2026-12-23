@@ -300,7 +300,7 @@ function renderChannels() {
 
     const q = channelSearch.value.toLowerCase();
 
-    const cs = manifest.channels.filter(c =>
+    const cs = manifest.channels.filter(c => !/unused/i.test(c.name) &&
         (mode.value === 'all' ||
          c.mode === mode.value) &&
         `${c.name} ${c.column} ${c.group}`
