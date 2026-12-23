@@ -9,6 +9,8 @@ const search = $('#test-search');
 const results = $('.no-tests');
 const count = $('.test-count');
 
+const mobile = window.matchMedia('(max-width: 950px)');
+
 let tests = [];
 let manifest = null;
 let selected = new Map();
@@ -45,19 +47,28 @@ async function get(path) {
 
 function el(tag, text, cls) {
     const e = document.createElement(tag);
-    if (text !== undefined) e.textContent = text;
-    if (cls) e.className = cls;
+
+    if (text !== undefined) {
+        e.textContent = text;
+    }
+
+    if (cls) {
+        e.className = cls;
+    }
+
     return e;
 }
+
+// TEST SELECTION
 
 function showTests() {
     results.replaceChildren();
     count.textContent = `${tests.length} tests`;
 
+    const q = search.value.toLowerCase();
+
     for (const t of tests.filter(t =>
-        t.name.toLowerCase().includes(
-            search.value.toLowerCase()
-        )
+        t.name.toLowerCase().includes(q)
     )) {
         const b = el('button', undefined, 'test-item');
 
@@ -76,10 +87,16 @@ function showTests() {
 }
 
 async function openTests() {
+    closeMobilePanels();
+
     previousFocus = document.activeElement;
     search.value = '';
+
     dialog.showModal();
-    search.focus();
+
+    if (!mobile.matches) {
+        search.focus();
+    }
 
     results.textContent = 'Loading tests…';
 
@@ -119,12 +136,15 @@ dialog.addEventListener('close', () => {
     previousFocus?.focus();
 });
 
+// CHANNEL CONTROLS
+
 const channelSearch = $('.search-wrap input');
 const channelList = el('div', undefined, 'channel-list');
 
 $('.channels .sidebar-note').replaceWith(channelList);
 
 const mode = el('select');
+
 mode.setAttribute('aria-label', 'Channel type');
 
 for (const [v, t] of [
@@ -158,6 +178,8 @@ const colors = [
     '#e4a4d4'
 ];
 
+// OPEN TEST
+
 async function openTest(t) {
     const g = ++generation;
 
@@ -165,6 +187,7 @@ async function openTest(t) {
     clearTimeout(timer);
 
     dialog.close();
+    closeMobilePanels();
 
     manifest = null;
     selected.clear();
@@ -179,12 +202,16 @@ async function openTest(t) {
 
     channelSearch.disabled = mode.disabled = true;
 
+    updateMobileCounts();
+
     const area = $('.plot');
     const oldGraph = $('#graph');
 
     if (oldGraph && oldGraph._fullLayout) {
         Plotly.purge(oldGraph);
     }
+
+    area.classList.remove('has-graph');
 
     area.replaceChildren(
         el('p', 'Loading test…')
@@ -206,6 +233,7 @@ async function openTest(t) {
         mode.value = 'scaled';
 
         area.replaceChildren();
+        area.classList.add('has-graph');
 
         const heading = el(
             'h2',
@@ -234,8 +262,17 @@ async function openTest(t) {
         renderChannels();
         renderPicked();
 
+        if (mobile.matches) {
+            toggleMobilePanel(
+                mobileChannelsPanel,
+                mobileChannelsButton
+            );
+        }
+
     } catch (e) {
         if (g === generation) {
+            area.classList.remove('has-graph');
+
             area.replaceChildren(
                 el('p', e.message)
             );
@@ -314,9 +351,11 @@ function renderChannels() {
             channelList.append(b);
         }
     }
+
+    updateMobileCounts();
 }
 
-// PHYSICAL MEASUREMENT UNITS
+// MEASUREMENT UNITS
 
 function measurement(c) {
     const col = c.column || '';
@@ -382,7 +421,7 @@ function measurement(c) {
     };
 }
 
-// MOST RECENT MEASUREMENT TYPE BECOMES PRIMARY
+// DYNAMIC Y AXES
 
 function axesFor(entries) {
     const axes = new Map();
@@ -430,9 +469,11 @@ function renderPicked() {
 
         picked.append(b);
     }
+
+    updateMobileCounts();
 }
 
-// DOWNLOAD AND CACHE BINARY SENSOR DATA
+// BINARY DATA DOWNLOAD
 
 async function binary(id, file) {
     const key = id + '/' + file;
@@ -452,6 +493,12 @@ async function binary(id, file) {
         const bytes = new Uint8Array(buf);
 
         if (bytes[0] === 31 && bytes[1] === 139) {
+            if (typeof DecompressionStream === 'undefined') {
+                throw Error(
+                    'This browser does not support gzip decompression. Update your browser or iOS.'
+                );
+            }
+
             buf = await new Response(
                 new Blob([buf])
                     .stream()
@@ -481,7 +528,9 @@ async function binary(id, file) {
 
     cache.set(key, promise);
 
-    if (cache.size > 100) {
+    const cacheLimit = mobile.matches ? 30 : 100;
+
+    if (cache.size > cacheLimit) {
         cache.delete(cache.keys().next().value);
     }
 
@@ -494,7 +543,7 @@ async function binary(id, file) {
     }
 }
 
-// AUTOMATIC FULL-RESOLUTION LOADING
+// FULL RESOLUTION ON ZOOM
 
 async function traceData(id, c, r) {
     const chunks = r
@@ -504,9 +553,13 @@ async function traceData(id, c, r) {
         )
         : [];
 
+    const sampleLimit = mobile.matches
+        ? 150000
+        : 300000;
+
     if (
         !r ||
-        chunks.reduce((n, k) => n + k.count, 0) > 300000
+        chunks.reduce((n, k) => n + k.count, 0) > sampleLimit
     ) {
         return {
             ...await binary(id, c.overview),
@@ -540,7 +593,7 @@ async function traceData(id, c, r) {
     };
 }
 
-// GRAPH RENDERING
+// PLOT RENDERING
 
 async function draw() {
     const rev = ++revision;
@@ -573,10 +626,11 @@ async function draw() {
         const axes = axesFor(entries);
         const axisLayout = {};
 
+        const small = mobile.matches;
         const extra = axes.size - 1;
 
         const step = Math.min(
-            0.105,
+            small ? 0.13 : 0.105,
             0.40 / Math.max(1, extra)
         );
 
@@ -601,15 +655,19 @@ async function draw() {
                 i === 1 ? 'yaxis' : 'yaxis' + i
             ] = {
                 title: {
-                    text: a.title,
+                    text: small ? a.unit : a.title,
+
                     font: {
-                        color: a.color
+                        color: a.color,
+                        size: small ? 11 : 14
                     },
-                    standoff: 8
+
+                    standoff: small ? 4 : 8
                 },
 
                 tickfont: {
-                    color: a.color
+                    color: a.color,
+                    size: small ? 10 : 12
                 },
 
                 autorange: true,
@@ -622,6 +680,7 @@ async function draw() {
                 ...(i === 1 ? {} : {
                     overlaying: 'y',
                     anchor: 'free',
+
                     position: Math.max(
                         0,
                         Math.min(1, position)
@@ -658,7 +717,7 @@ async function draw() {
 
                         line: {
                             color,
-                            width: 1.4
+                            width: small ? 1.2 : 1.4
                         },
 
                         hovertemplate:
@@ -684,15 +743,20 @@ async function draw() {
                 paper_bgcolor: '#1e1e1e',
                 plot_bgcolor: '#1e1e1e',
 
+                autosize: true,
+
                 font: {
-                    color: '#eee'
+                    color: '#eee',
+                    size: small ? 10 : 12
                 },
 
                 margin: {
-                    l: 85,
-                    r: extra ? 85 : 20,
-                    t: 20,
-                    b: 85
+                    l: small ? 48 : 85,
+                    r: small
+                        ? (extra ? 48 : 12)
+                        : (extra ? 85 : 20),
+                    t: small ? 32 : 20,
+                    b: small ? 48 : 85
                 },
 
                 xaxis: {
@@ -705,8 +769,11 @@ async function draw() {
                     spikesnap: 'cursor',
 
                     title: {
-                        text: 'Time since recording start (s)',
-                        standoff: 15
+                        text: small
+                            ? 'Time (s)'
+                            : 'Time since recording start (s)',
+
+                        standoff: small ? 6 : 15
                     },
 
                     automargin: true,
@@ -724,12 +791,14 @@ async function draw() {
 
                 hoverlabel: {
                     bgcolor: '#111',
+
                     font: {
-                        color: '#eee'
+                        color: '#eee',
+                        size: small ? 10 : 12
                     }
                 },
 
-                dragmode: 'zoom',
+                dragmode: small ? 'pan' : 'zoom',
 
                 showlegend: false,
 
@@ -740,8 +809,15 @@ async function draw() {
 
             {
                 responsive: true,
-                scrollZoom: true,
-                displaylogo: false
+                scrollZoom: !small,
+                displaylogo: false,
+
+                displayModeBar: small ? true : 'hover',
+
+                modeBarButtonsToRemove: [
+                    'lasso2d',
+                    'select2d'
+                ]
             }
         );
 
@@ -793,3 +869,131 @@ async function draw() {
         }
     }
 }
+
+// MOBILE INTERFACE
+
+const mobileControls = el(
+    'div',
+    undefined,
+    'mobile-controls'
+);
+
+const mobileChannelsButton = el(
+    'button',
+    '☰ Channels'
+);
+
+const mobilePlottedButton = el(
+    'button',
+    'Plotted (0)'
+);
+
+const mobileChannelsPanel = $('.channels');
+const mobilePlottedPanel = $('.plotted');
+
+mobileChannelsButton.setAttribute(
+    'aria-expanded',
+    'false'
+);
+
+mobilePlottedButton.setAttribute(
+    'aria-expanded',
+    'false'
+);
+
+mobileControls.append(
+    mobileChannelsButton,
+    mobilePlottedButton
+);
+
+$('.workspace').after(mobileControls);
+
+function updateMobileCounts() {
+    mobileChannelsButton.textContent =
+        '☰ Channels';
+
+    mobilePlottedButton.textContent =
+        `Plotted (${selected.size})`;
+}
+
+function closeMobilePanels() {
+    mobileChannelsPanel.classList.remove('mobile-open');
+    mobilePlottedPanel.classList.remove('mobile-open');
+
+    mobileChannelsButton.classList.remove('active');
+    mobilePlottedButton.classList.remove('active');
+
+    mobileChannelsButton.setAttribute(
+        'aria-expanded',
+        'false'
+    );
+
+    mobilePlottedButton.setAttribute(
+        'aria-expanded',
+        'false'
+    );
+}
+
+function toggleMobilePanel(panel, button) {
+    const wasOpen = panel.classList.contains('mobile-open');
+
+    closeMobilePanels();
+
+    if (!wasOpen) {
+        panel.classList.add('mobile-open');
+        button.classList.add('active');
+
+        button.setAttribute(
+            'aria-expanded',
+            'true'
+        );
+    }
+}
+
+mobileChannelsButton.onclick = () => {
+    toggleMobilePanel(
+        mobileChannelsPanel,
+        mobileChannelsButton
+    );
+};
+
+mobilePlottedButton.onclick = () => {
+    toggleMobilePanel(
+        mobilePlottedPanel,
+        mobilePlottedButton
+    );
+};
+
+$('.plot').addEventListener('pointerdown', () => {
+    if (mobile.matches) {
+        closeMobilePanels();
+    }
+});
+
+let resizeTimer;
+
+window.addEventListener('resize', () => {
+    if (!mobile.matches) {
+        closeMobilePanels();
+    }
+
+    clearTimeout(resizeTimer);
+
+    resizeTimer = setTimeout(() => {
+        const graph = $('#graph');
+
+        if (graph && graph._fullLayout) {
+            Plotly.Plots.resize(graph);
+        }
+    }, 150);
+});
+
+mobile.addEventListener('change', () => {
+    closeMobilePanels();
+
+    if (manifest && selected.size) {
+        draw();
+    }
+});
+
+updateMobileCounts();
