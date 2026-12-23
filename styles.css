@@ -72,6 +72,7 @@ h1 span {
 }
 
 .workspace {
+  height: calc(100vh - 80px);
   height: calc(100dvh - 80px);
   display: grid;
   grid-template-columns: 23% minmax(200px, 1fr) 23%;
@@ -138,6 +139,7 @@ input:disabled, select:disabled {
   place-items: center;
   background: #1e1e1e;
   min-width: 0;
+  min-height: 0;
 }
 
 .empty-state {
@@ -262,7 +264,7 @@ dialog input {
   margin-top: 5px;
 }
 
-.plot:has(.graph) {
+.plot.has-graph {
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -274,97 +276,233 @@ dialog input {
 .plot-title {
   font-size: 18px;
   margin: 18px 16px 8px;
+  flex-shrink: 0;
 }
 
 .plot-status {
   font-size: 12px;
   color: #aaa;
   padding: 0 16px 10px;
+  flex-shrink: 0;
 }
 
 .graph {
   flex: 1;
-  min-height: 220px;
+  min-height: 0;
   min-width: 0;
   width: 100%;
 }
 
-@media(max-width: 800px) {
-  .workspace {
-    grid-template-columns: 210px minmax(180px, 1fr);
-  }
-
-  .plotted {
-    display: none;
-  }
-
-  h1 {
-    flex: 0 0 160px;
-  }
-
-  .toolbar {
-    gap: 12px;
-  }
-
-  .open-button {
-    min-width: 200px;
-  }
+.mobile-controls {
+  display: none;
 }
 
-@media(max-width: 480px) {
+/* MOBILE AND TABLET */
+
+@media (max-width: 950px) {
+
+  html, body {
+    width: 100%;
+    margin: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    -webkit-text-size-adjust: 100%;
+  }
+
   .toolbar {
-    height: 120px;
-    flex-wrap: wrap;
-    padding: 14px 16px;
+    height: auto;
+    min-height: 62px;
+    flex-shrink: 0;
+    padding: 10px 12px;
     gap: 10px;
+    justify-content: space-between;
   }
 
   h1 {
-    font-size: 24px;
-    flex: 1 0 100%;
+    font-size: 22px;
+    flex: 0 1 auto;
+    white-space: nowrap;
   }
 
   .open-button {
-    padding: 8px 12px;
-    width: 100%;
+    min-width: 0;
+    min-height: 42px;
+    padding: 10px 12px;
+    font-size: 13px;
+    gap: 10px;
+    white-space: nowrap;
   }
 
   .workspace {
-    height: calc(100dvh - 120px);
-    grid-template-columns: 135px minmax(0, 1fr);
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    height: auto;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .plot {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .plot-title {
+    font-size: 16px;
+    margin: 12px 12px 6px;
+  }
+
+  .plot-status {
+    font-size: 11px;
+    padding: 0 12px 6px;
+  }
+
+  .graph {
+    flex: 1;
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .channels,
+  .plotted {
+    display: none;
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: 65%;
+    max-height: 100%;
+    z-index: 100;
+    background: #171717;
+    border: 1px solid #444;
+    border-top: 3px solid var(--red);
+    border-radius: 14px 14px 0 0;
+    box-shadow: 0 -10px 40px #0009;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .channels.mobile-open,
+  .plotted.mobile-open {
+    display: block;
   }
 
   aside h2 {
-    padding: 18px 10px;
-    font-size: 12px;
-    letter-spacing: 1px;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: #171717;
+    padding: 16px;
+    font-size: 13px;
   }
 
   .search-wrap {
-    padding: 10px;
-  }
-
-  .search-wrap input {
-    font-size: 13px;
-    padding: 10px 7px;
-  }
-
-  .sidebar-note {
-    font-size: 13px;
-    padding: 0 10px;
-  }
-
-  .empty-state {
     padding: 12px;
   }
 
+  .search-wrap input,
+  .search-wrap select,
+  dialog input {
+    font-size: 16px;
+  }
+
+  .channel-button,
+  .picked-button {
+    min-height: 44px;
+    padding: 12px;
+    font-size: 14px;
+  }
+
+  .mobile-controls {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    background: #080808;
+    border-top: 1px solid #444;
+    z-index: 101;
+  }
+
+  .mobile-controls button {
+    flex: 1;
+    min-width: 0;
+    min-height: 48px;
+    padding: 10px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .mobile-controls button.active {
+    border-color: var(--red);
+    background: #47202a;
+  }
+
+  .empty-state {
+    padding: 20px;
+  }
+
   .empty-state h2 {
-    font-size: 21px;
+    font-size: 24px;
   }
 
   .empty-state button {
-    min-width: 0;
+    min-width: 180px;
     font-size: 16px;
-    padding: 10px 16px;
+  }
+
+  dialog {
+    width: calc(100% - 24px);
+    max-height: 85vh;
+    max-height: 85dvh;
+    padding: 16px;
+  }
+
+  .no-tests {
+    max-height: 50vh;
+    max-height: 50dvh;
+  }
+}
+
+/* PHONE LANDSCAPE */
+
+@media (max-height: 500px) and (max-width: 950px) {
+
+  .toolbar {
+    min-height: 48px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+
+  .plot-title {
+    margin-top: 6px;
+    font-size: 14px;
+  }
+
+  .mobile-controls button {
+    min-height: 38px;
+    padding: 6px;
+  }
+
+  .channels,
+  .plotted {
+    height: 90%;
   }
 }
